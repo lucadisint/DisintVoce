@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.18)
+project(disint_whisper LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_C_STANDARD 11)
+
+set(WHISPER_DIR "${CMAKE_SOURCE_DIR}/../../../../third_party/whisper.cpp")
+
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+set(GGML_CPU ON CACHE BOOL "" FORCE)
+
+add_subdirectory("${WHISPER_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/whisper_build" EXCLUDE_FROM_ALL)
+
+add_library(disint_whisper SHARED whisper_jni.c)
+
+target_include_directories(disint_whisper PRIVATE
+    "${WHISPER_DIR}/include"
+    "${WHISPER_DIR}/ggml/include"
+)
+
+target_compile_options(disint_whisper PRIVATE -O3)
+target_link_options(disint_whisper PRIVATE -Wl,-z,max-page-size=16384)
+
+find_library(LOG_LIB log)
+target_link_libraries(disint_whisper PRIVATE whisper ${LOG_LIB} android)

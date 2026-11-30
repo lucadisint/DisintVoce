@@ -1,0 +1,108 @@
+#include <jni.h>
+#include <android/log.h>
+#include <stdlib.h>
+#include <string.h>
+#include "whisper.h"
+
+#define TAG "DisintVoceJNI"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+JNIEXPORT jlong JNICALL
+Java_it_disint_voce_WhisperNative_initContext(JNIEnv *env, jobject thiz, jstring modelPath) {
+    (void) thiz;
+    const char *path = (*env)->GetStringUTFChars(env, modelPath, NULL);
+    if (!path) return 0;
+
+    struct whisper_context_params cparams = whisper_context_default_params();
+    cparams.use_gpu = false;
+    struct whisper_context *ctx = whisper_init_from_file_with_params(path, cparams);
+    (*env)->ReleaseStringUTFChars(env, modelPath, path);
+
+    if (!ctx) {
+        LOGE("whisper_init_from_file_with_params failed");
+        return 0;
+    }
+    LOGI("Whisper context initialized");
+    return (jlong) (intptr_t) ctx;
+}
+
+JNIEXPORT void JNICALL
+Java_it_disint_voce_WhisperNative_freeContext(JNIEnv *env, jobject thiz, jlong ctxPtr) {
+    (void) env;
+    (void) thiz;
+    if (ctxPtr != 0) {
+        struct whisper_context *ctx = (struct whisper_context *) (intptr_t) ctxPtr;
+        whisper_free(ctx);
+        LOGI("Whisper context freed");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_it_disint_voce_WhisperNative_transcribe(
+        JNIEnv *env,
+        jobject thiz,
+        jlong ctxPtr,
+        jint numThreads,
+        jstring langStr,
+        jfloatArray audioData
+) {
+    (void) thiz;
+    if (ctxPtr == 0 || audioData == NULL) {
+        return (*env)->NewStringUTF(env, "");
+    }
+
+    struct whisper_context *ctx = (struct whisper_context *) (intptr_t) ctxPtr;
+    const char *lang = langStr ? (*env)->GetStringUTFChars(env, langStr, NULL) : "it";
+    jfloat *samples = (*env)->GetFloatArrayElements(env, audioData, NULL);
+    jsize nSamples = (*env)->GetArrayLength(env, audioData);
+
+    struct whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    params.print_realtime = false;
+    params.print_progress = false;
+    params.print_timestamps = false;
+    params.print_special = false;
+    params.translate = false;
+    params.language = (lang && strlen(lang) > 0) ? lang : "it";
+    params.n_threads = numThreads > 0 ? numThreads : 4;
+    params.offset_ms = 0;
+    params.no_context = true;
+    params.single_segment = false;
+
+    int rc = whisper_full(ctx, params, samples, (int) nSamples);
+
+    (*env)->ReleaseFloatArrayElements(env, audioData, samples, JNI_ABORT);
+    if (langStr && lang) {
+        (*env)->ReleaseStringUTFChars(env, langStr, lang);
+    }
+
+    if (rc != 0) {
+        LOGE("whisper_full failed with code %d", rc);
+        return (*env)->NewStringUTF(env, "");
+    }
+
+    int nSegments = whisper_full_n_segments(ctx);
+    size_t totalLen = 1;
+    for (int i = 0; i < nSegments; i++) {
+        const char *seg = whisper_full_get_segment_text(ctx, i);
+        if (seg) totalLen += strlen(seg) + 1;
+    }
+
+    char *out = (char *) calloc(totalLen, 1);
+    if (!out) {
+        return (*env)->NewStringUTF(env, "");
+    }
+
+    for (int i = 0; i < nSegments; i++) {
+        const char *seg = whisper_full_get_segment_text(ctx, i);
+        if (seg) {
+            strcat(out, seg);
+        }
+    }
+
+    jstring result = (*env)->NewStringUTF(env, out);
+    // Azzera il buffer in RAM prima di liberarlo
+    memset(out, 0, totalLen);
+    free(out);
+    return result;
+}
