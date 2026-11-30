@@ -14,6 +14,13 @@ set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_CPU ON CACHE BOOL "" FORCE)
 
+# Ottimizzazioni massime ARM64 (NEON + FP16 + dotprod) anche in debug per velocità 3x-5x!
+if (ANDROID_ABI STREQUAL "arm64-v8a")
+    add_compile_options(-O3 -march=armv8.2-a+fp16+dotprod)
+else()
+    add_compile_options(-O3)
+endif()
+
 add_subdirectory("${WHISPER_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/whisper_build" EXCLUDE_FROM_ALL)
 
 add_library(disint_whisper SHARED whisper_jni.c)

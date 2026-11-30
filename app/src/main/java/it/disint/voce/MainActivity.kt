@@ -19,6 +19,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.*
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -27,8 +28,6 @@ class MainActivity : AppCompatActivity() {
     private var loadedModelPath: String? = null
     private var pendingAudioUri: Uri? = null
     private var isBusy: Boolean = false
-
-    // Stato SOLO in RAM: mai salvato su disco, sparisce alla chiusura!
     private var currentTranscript: String = ""
 
     private lateinit var statusBadge: TextView
@@ -43,9 +42,7 @@ class MainActivity : AppCompatActivity() {
     private val pickAudioLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) {
-            handleAudioUri(uri)
-        }
+        if (uri != null) handleAudioUri(uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,7 +75,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
         })
         titleCol.addView(TextView(this).apply {
-            text = "100% Offline · Zero salvataggi · Effimera"
+            text = "100% Offline · Mantiene solo l'ultima"
             textSize = 12f
             setTextColor(Color.parseColor("#34D399"))
         })
@@ -105,7 +102,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(14), dp(12), dp(14), dp(20))
         }
 
-        // Progress box (visibile durante download modello o trascrizione)
+        // Progress bar reale + tempo stimato rimanente
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
@@ -114,7 +111,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         progressLabel = TextView(this).apply {
-            textSize = 13f
+            textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#38BDF8"))
             visibility = View.GONE
             setPadding(0, 0, 0, dp(10))
@@ -122,16 +120,15 @@ class MainActivity : AppCompatActivity() {
         body.addView(progressBar)
         body.addView(progressLabel)
 
-        // Card Trascrizione (area principale)
+        // Card Trascrizione
         val resultCard = makeCard("#111B2E", "#34D399")
         resultCard.addView(TextView(this).apply {
-            text = "TRASCRIZIONE (SOLO IN MEMORIA)"
+            text = "ULTIMA TRASCRIZIONE"
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#34D399"))
         })
         transcriptView = TextView(this).apply {
-            text = "Condividi un vocale da WhatsApp verso Disint Voce, oppure scegli un file audio qui sotto.\n\nNulla viene salvato: quando chiudi l'app il testo sparisce."
             textSize = 16.5f
             setLineSpacing(dp(4).toFloat(), 1.0f)
             setTextColor(Color.parseColor("#E2E8F0"))
@@ -150,7 +147,7 @@ class MainActivity : AppCompatActivity() {
         }
         (btnCopy.layoutParams as LinearLayout.LayoutParams).apply { width = 0; weight = 1f; rightMargin = dp(6) }
 
-        val btnClear = makeActionButton("🗑 Pulisci", "#1E293B", Color.WHITE) {
+        val btnClear = makeActionButton("🗑 Cancella", "#7F1D1D", Color.WHITE) {
             wipeTranscript()
         }
         (btnClear.layoutParams as LinearLayout.LayoutParams).apply { width = 0; weight = 1f; leftMargin = dp(6) }
@@ -167,10 +164,10 @@ class MainActivity : AppCompatActivity() {
         (btnPick.layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(12)
         body.addView(btnPick)
 
-        // Card Motore Offline (Modello + Lingua)
+        // Card Motore Offline
         val setupCard = makeCard("#141C2E", "#26334D")
         setupCard.addView(TextView(this).apply {
-            text = "MOTORE WHISPER OFFLINE"
+            text = "MOTORE WHISPER OFFLINE (ARM64 FP16 VELOCE)"
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#94A3B8"))
@@ -201,18 +198,10 @@ class MainActivity : AppCompatActivity() {
         setupCard.addView(langButtonsBox)
         body.addView(setupCard)
 
-        // Pulsante chiudi & dimentica
-        val btnExit = makeActionButton("✕ Chiudi e cancella dalla memoria", "#3B1219", Color.parseColor("#FCA5A5")) {
-            wipeTranscript()
-            finishAndRemoveTask()
-        }
-        body.addView(btnExit)
-
         scroll.addView(body)
         root.addView(scroll)
         setContentView(root)
 
-        // Gestione sicura WindowInsets (Android 15/16/17 edge-to-edge)
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             topBar.setPadding(dp(16), sys.top + dp(12), dp(16), dp(12))
@@ -220,6 +209,7 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
+        restoreLastTranscript()
         refreshModelUi()
         extractSharedAudio(intent)?.let { handleAudioUri(it) }
     }
@@ -230,10 +220,21 @@ class MainActivity : AppCompatActivity() {
         extractSharedAudio(intent)?.let { handleAudioUri(it) }
     }
 
-    // NON salviamo nulla nello stato di sistema!
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        outState.clear()
+    private fun restoreLastTranscript() {
+        val (savedText, savedMeta) = ModelManager.getLastTranscript(this)
+        if (savedText.isNotBlank()) {
+            currentTranscript = savedText
+            transcriptView.text = savedText
+            actionRow.visibility = View.VISIBLE
+            if (savedMeta.isNotBlank()) {
+                progressLabel.visibility = View.VISIBLE
+                progressLabel.text = savedMeta
+            }
+        } else {
+            transcriptView.text = "Condividi un vocale da WhatsApp verso Disint Voce, oppure scegli un file audio qui sotto.\n\nL'ultima trascrizione resta visibile finché non premi Cancella (o ne invii una nuova)."
+            actionRow.visibility = View.GONE
+            progressLabel.visibility = View.GONE
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -255,9 +256,9 @@ class MainActivity : AppCompatActivity() {
         statusBadge.background = if (ready) pillBg("#0D2B24", "#34D399", 16) else pillBg("#2B210B", "#FBBF24", 16)
 
         modelStatusText.text = if (ready) {
-            "Modello pronto sul telefono: ${selected.label} (${selected.sizeLabel}). Funziona anche senza internet!"
+            "Attivo: ${selected.label} (${selected.sizeLabel}). Per massima velocità usa 'Veloce (~57 MB)'."
         } else {
-            "Primo utilizzo: tocca un modello qui sotto per scaricarlo 1 volta sola sul telefono (poi è 100% offline)."
+            "Primo utilizzo: tocca un modello per scaricarlo 1 volta sola sul telefono (poi 100% offline)."
         }
 
         modelButtonsBox.removeAllViews()
@@ -265,7 +266,7 @@ class MainActivity : AppCompatActivity() {
             val isSel = spec.id == selected.id
             val isDown = ModelManager.isModelReady(this, spec)
             val txt = "${if (isSel) "● " else ""}${spec.label.substringBefore(" ")}\n${spec.sizeLabel}${if (isDown) " ✓" else ""}"
-            val btn = TextView(this).apply {
+            modelButtonsBox.addView(TextView(this).apply {
                 text = txt
                 gravity = Gravity.CENTER
                 textSize = 12f
@@ -285,8 +286,7 @@ class MainActivity : AppCompatActivity() {
                         refreshModelUi()
                     }
                 }
-            }
-            modelButtonsBox.addView(btn)
+            })
         }
 
         langButtonsBox.removeAllViews()
@@ -319,14 +319,14 @@ class MainActivity : AppCompatActivity() {
         progressBar.isIndeterminate = false
         progressBar.progress = 0
         progressLabel.visibility = View.VISIBLE
-        progressLabel.text = "Scaricamento modello offline ${spec.label} (${spec.sizeLabel})…"
+        progressLabel.text = "Scaricamento modello ${spec.label} (${spec.sizeLabel})…"
 
         scope.launch {
             try {
                 ModelManager.downloadModel(this@MainActivity, spec) { pct, doneMb, totMb ->
                     runOnUiThread {
                         progressBar.progress = pct
-                        progressLabel.text = "Scaricamento modello: $pct% ($doneMb / $totMb MB) — solo questa prima volta"
+                        progressLabel.text = "Scaricamento modello: $pct% ($doneMb / $totMb MB) — solo la prima volta"
                     }
                 }
                 isBusy = false
@@ -366,23 +366,58 @@ class MainActivity : AppCompatActivity() {
         actionRow.visibility = View.GONE
         progressBar.visibility = View.VISIBLE
         progressBar.isIndeterminate = true
+        progressBar.progress = 0
         progressLabel.visibility = View.VISIBLE
-        progressLabel.text = "Decodifica audio WhatsApp in RAM…"
-        transcriptView.text = "Elaborazione 100% offline in corso…"
+        progressLabel.text = "Decodifica audio WhatsApp…"
+        transcriptView.text = "Preparazione trascrizione offline…"
 
         val modelPath = ModelManager.modelFile(this, spec).absolutePath
         val lang = ModelManager.getLanguage(this)
 
         scope.launch {
             try {
-                val t0 = System.currentTimeMillis()
                 val samples = AudioDecoder.decodeToMono16k(this@MainActivity, uri)
                 if (samples.isEmpty()) {
                     throw IllegalStateException("Audio vuoto o formato non leggibile")
                 }
 
                 val durationSec = (samples.size / 16000.0).toInt().coerceAtLeast(1)
-                progressLabel.text = "Trascrizione offline (${durationSec}s di audio)…"
+                progressBar.isIndeterminate = false
+                progressBar.progress = 2
+                progressLabel.text = "Caricamento motore… (audio ${durationSec}s)"
+
+                val liveBuilder = StringBuilder()
+                val transcribeStart = System.currentTimeMillis()
+
+                val cb = object : WhisperProgressCallback {
+                    override fun onProgress(percent: Int) {
+                        val p = percent.coerceIn(1, 99)
+                        val elapsedSec = (System.currentTimeMillis() - transcribeStart) / 1000.0
+                        val etaText = if (p >= 5 && elapsedSec >= 0.4) {
+                            val rem = ((elapsedSec * (100 - p)) / p).roundToInt().coerceAtLeast(1)
+                            " · ~${rem}s rimanenti"
+                        } else {
+                            ""
+                        }
+                        runOnUiThread {
+                            progressBar.isIndeterminate = false
+                            progressBar.progress = p
+                            progressLabel.text = "Trascrizione: $p%$etaText (audio ${durationSec}s)"
+                        }
+                    }
+
+                    override fun onSegment(text: String) {
+                        val clean = text.trim()
+                        if (clean.isNotEmpty()) {
+                            if (liveBuilder.isNotEmpty()) liveBuilder.append(" ")
+                            liveBuilder.append(clean)
+                            val partial = liveBuilder.toString()
+                            runOnUiThread {
+                                transcriptView.text = partial
+                            }
+                        }
+                    }
+                }
 
                 val text = withContext(Dispatchers.Default) {
                     if (whisperCtxPtr == 0L || loadedModelPath != modelPath) {
@@ -396,19 +431,24 @@ class MainActivity : AppCompatActivity() {
                     if (whisperCtxPtr == 0L) {
                         throw IllegalStateException("Impossibile caricare il modello Whisper")
                     }
-                    val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-                    val res = WhisperNative.transcribe(whisperCtxPtr, threads, lang, samples)
-                    // Azzera subito i campioni audio in RAM
+                    val threads = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
+                    val res = WhisperNative.transcribe(whisperCtxPtr, threads, lang, samples, cb)
                     samples.fill(0f)
                     res.trim()
                 }
 
-                val elapsed = ((System.currentTimeMillis() - t0) / 1000.0)
+                val elapsed = ((System.currentTimeMillis() - transcribeStart) / 1000.0)
                 currentTranscript = text.ifBlank { "(Nessun parlato rilevato nell'audio)" }
+                val meta = String.format("✓ Completata offline in %.1fs (audio %ds) · %s", elapsed, durationSec, spec.label.substringBefore(" "))
+
                 transcriptView.text = currentTranscript
                 actionRow.visibility = View.VISIBLE
+                progressBar.progress = 100
                 progressBar.visibility = View.GONE
-                progressLabel.text = String.format("✓ Completata offline in %.1f s (audio %ds) · Non salvata", elapsed, durationSec)
+                progressLabel.text = meta
+
+                // Salva SOLO l'ultima trascrizione finché l'utente non clicca Cancella
+                ModelManager.saveLastTranscript(this@MainActivity, currentTranscript, meta)
             } catch (e: Exception) {
                 progressBar.visibility = View.GONE
                 progressLabel.text = "Errore trascrizione"
@@ -428,9 +468,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun wipeTranscript() {
         currentTranscript = ""
-        transcriptView.text = "Memoria pulita.\n\nCondividi un nuovo vocale da WhatsApp verso Disint Voce."
+        ModelManager.clearLastTranscript(this)
+        transcriptView.text = "Trascrizione cancellata.\n\nCondividi un nuovo vocale da WhatsApp verso Disint Voce."
         actionRow.visibility = View.GONE
         progressLabel.visibility = View.GONE
+        Toast.makeText(this, "Trascrizione eliminata", Toast.LENGTH_SHORT).show()
     }
 
     private fun makeCard(bgHex: String, borderHex: String): LinearLayout {
@@ -471,7 +513,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        currentTranscript = ""
         scope.cancel()
         if (whisperCtxPtr != 0L) {
             WhisperNative.freeContext(whisperCtxPtr)

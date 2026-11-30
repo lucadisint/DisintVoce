@@ -20,26 +20,28 @@ object ModelManager {
     private const val PREFS = "disint_voce_model_prefs"
     private const val KEY_MODEL = "selected_model"
     private const val KEY_LANG = "selected_lang"
+    private const val KEY_LAST_TEXT = "last_transcript_text"
+    private const val KEY_LAST_META = "last_transcript_meta"
 
     val MODELS = listOf(
         WhisperModelSpec(
-            id = "small_q5",
-            label = "Alta qualità (Consigliato)",
-            sizeLabel = "~181 MB",
-            fileName = "ggml-small-q5_1.bin",
-            url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
-        ),
-        WhisperModelSpec(
             id = "base_q5",
-            label = "Veloce / Leggero",
+            label = "Veloce (Consigliato)",
             sizeLabel = "~57 MB",
             fileName = "ggml-base-q5_1.bin",
             url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin"
+        ),
+        WhisperModelSpec(
+            id = "small_q5",
+            label = "Alta qualità",
+            sizeLabel = "~181 MB",
+            fileName = "ggml-small-q5_1.bin",
+            url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
         )
     )
 
     fun getSelectedModel(ctx: Context): WhisperModelSpec {
-        val id = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_MODEL, "small_q5")
+        val id = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_MODEL, "base_q5")
         return MODELS.firstOrNull { it.id == id } ?: MODELS.first()
     }
 
@@ -52,6 +54,28 @@ object ModelManager {
 
     fun setLanguage(ctx: Context, lang: String) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_LANG, lang).apply()
+    }
+
+    // Mantiene SOLO l'ultima trascrizione finché l'utente non la cancella esplicitamente
+    fun getLastTranscript(ctx: Context): Pair<String, String> {
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val txt = sp.getString(KEY_LAST_TEXT, "") ?: ""
+        val meta = sp.getString(KEY_LAST_META, "") ?: ""
+        return txt to meta
+    }
+
+    fun saveLastTranscript(ctx: Context, text: String, meta: String) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_LAST_TEXT, text)
+            .putString(KEY_LAST_META, meta)
+            .apply()
+    }
+
+    fun clearLastTranscript(ctx: Context) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .remove(KEY_LAST_TEXT)
+            .remove(KEY_LAST_META)
+            .apply()
     }
 
     fun modelFile(ctx: Context, spec: WhisperModelSpec): File {
@@ -78,7 +102,7 @@ object ModelManager {
             instanceFollowRedirects = true
             connectTimeout = 15_000
             readTimeout = 30_000
-            setRequestProperty("User-Agent", "DisintVoce/1.0")
+            setRequestProperty("User-Agent", "DisintVoce/1.1")
         }
         try {
             if (conn.responseCode !in 200..299) {
