@@ -20,6 +20,7 @@ object ModelManager {
     private const val PREFS = "disint_voce_model_prefs"
     private const val KEY_MODEL = "selected_model"
     private const val KEY_LANG = "selected_lang"
+    private const val KEY_ONLINE = "use_online_turbo"
     private const val KEY_LAST_TEXT = "last_transcript_text"
     private const val KEY_LAST_META = "last_transcript_meta"
 
@@ -61,6 +62,13 @@ object ModelManager {
 
     fun setLanguage(ctx: Context, lang: String) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_LANG, lang).apply()
+    }
+
+    fun isOnlineTurbo(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ONLINE, false)
+
+    fun setOnlineTurbo(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_ONLINE, enabled).apply()
     }
 
     // Mantiene SOLO l'ultima trascrizione finché l'utente non la cancella esplicitamente
