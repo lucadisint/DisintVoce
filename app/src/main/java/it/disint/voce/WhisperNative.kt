@@ -15,6 +15,7 @@ object WhisperNative {
 
     external fun initContext(modelPath: String): Long
     external fun freeContext(ctxPtr: Long)
+    external fun requestAbort()
     external fun transcribe(
         ctxPtr: Long,
         numThreads: Int,
@@ -24,16 +25,18 @@ object WhisperNative {
     ): String
 }
 
-/**
- * Mantiene il contesto Whisper caldo in RAM a livello di processo
- * (evita di ricaricare il modello da 57-181 MB ogni volta che si condivide un vocale da WhatsApp!).
- */
 object WhisperEngine {
     private val mutex = Mutex()
     @Volatile
     private var ctxPtr: Long = 0L
     @Volatile
     private var loadedPath: String? = null
+
+    fun requestAbort() {
+        try {
+            WhisperNative.requestAbort()
+        } catch (_: Exception) {}
+    }
 
     suspend fun ensureLoaded(modelPath: String): Long = mutex.withLock {
         if (ctxPtr != 0L && loadedPath == modelPath) {

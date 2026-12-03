@@ -25,14 +25,24 @@ class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private var pendingAudioUri: Uri? = null
+    private var lastAudioUri: Uri? = null
+    private var lastRawAudio: RawAudio? = null
+    private var lastRunWasOnline: Boolean = false
+
+    private var activeJob: Job? = null
+    private var activeSessionId: Long = 0L
     private var isBusy: Boolean = false
+    private var isOfflineRunning: Boolean = false
+    private var isDownloadingModel: Boolean = false
     private var currentTranscript: String = ""
 
     private lateinit var statusBadge: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var progressLabel: TextView
+    private lateinit var liveSwitchBtn: TextView
     private lateinit var transcriptView: TextView
     private lateinit var actionRow: LinearLayout
+    private lateinit var retryOtherModeBtn: TextView
     private lateinit var modeButtonsBox: LinearLayout
     private lateinit var modelStatusText: TextView
     private lateinit var modelButtonsBox: LinearLayout
@@ -114,10 +124,18 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#38BDF8"))
             visibility = View.GONE
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(8))
+        }
+        // Pulsante live visibile durante Offline per passare ISTANTANEAMENTE a Online Turbo senza aspettare!
+        liveSwitchBtn = makeActionButton("⚡ Passa subito a Online Turbo (~2s)", "#38BDF8", Color.parseColor("#082F49")) {
+            switchToOnlineLive()
+        }.apply {
+            visibility = View.GONE
+            (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(10)
         }
         body.addView(progressBar)
         body.addView(progressLabel)
+        body.addView(liveSwitchBtn)
 
         // Card Trascrizione
         val resultCard = makeCard("#111B2E", "#34D399")
@@ -154,6 +172,20 @@ class MainActivity : AppCompatActivity() {
         actionRow.addView(btnCopy)
         actionRow.addView(btnClear)
         resultCard.addView(actionRow)
+
+        retryOtherModeBtn = makeActionButton("⚡ Rifai questo audio con Online Turbo", "#0C2438", Color.parseColor("#38BDF8")).apply {
+            visibility = View.GONE
+            background = pillBg("#0C2438", "#38BDF8", 10)
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
+            setOnClickListener {
+                if (lastRunWasOnline) {
+                    switchToOfflineLive()
+                } else {
+                    switchToOnlineLive()
+                }
+            }
+        }
+        resultCard.addView(retryOtherModeBtn)
         body.addView(resultCard)
 
         // Pulsante scelta manuale file audio
@@ -166,7 +198,7 @@ class MainActivity : AppCompatActivity() {
         // Card Motore Trascrizione (Offline / Online Turbo)
         val setupCard = makeCard("#141C2E", "#26334D")
         setupCard.addView(TextView(this).apply {
-            text = "MODALITÀ TRASCRIZIONE"
+            text = "MODALITÀ TRASCRIZIONE (CAMBIABILE ANCHE IN DIRETTA)"
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#94A3B8"))
@@ -228,7 +260,9 @@ class MainActivity : AppCompatActivity() {
 
         restoreLastTranscript()
         refreshModelUi()
-        prewarmSelectedModel()
+        if (!ModelManager.isOnlineTurbo(this)) {
+            prewarmSelectedModel()
+        }
         extractSharedAudio(intent)?.let { handleAudioUri(it) }
     }
 
@@ -265,6 +299,7 @@ class MainActivity : AppCompatActivity() {
             actionRow.visibility = View.GONE
             progressLabel.visibility = View.GONE
         }
+        retryOtherModeBtn.visibility = View.GONE
     }
 
     @Suppress("DEPRECATION")
@@ -312,10 +347,24 @@ class MainActivity : AppCompatActivity() {
                     setMargins(dp(4), 0, dp(4), 0)
                 }
                 setOnClickListener {
-                    if (isBusy) return@setOnClickListener
-                    ModelManager.setOnlineTurbo(this@MainActivity, isOnlineBtn)
-                    refreshModelUi()
-                    if (!isOnlineBtn) prewarmSelectedModel()
+                    if (isDownloadingModel) return@setOnClickListener
+                    if (isOnlineBtn) {
+                        // Se Offline è in corso -> interrompe subito e passa in diretta a Online Turbo!
+                        if (isBusy && isOfflineRunning && (lastRawAudio != null || lastAudioUri != null)) {
+                            switchToOnlineLive()
+                            return@setOnClickListener
+                        }
+                        ModelManager.setOnlineTurbo(this@MainActivity, true)
+                        refreshModelUi()
+                    } else {
+                        if (isBusy && !isOfflineRunning && lastAudioUri != null) {
+                            switchToOfflineLive()
+                            return@setOnClickListener
+                        }
+                        ModelManager.setOnlineTurbo(this@MainActivity, false)
+                        refreshModelUi()
+                        prewarmSelectedModel()
+                    }
                 }
             })
         }
@@ -323,7 +372,7 @@ class MainActivity : AppCompatActivity() {
         modelStatusText.text = when {
             online && ready -> "Online Turbo attivo (Groq large-v3-turbo · Zero Data Retention): trascrive audio da 3–4 min in ~2s. Se manca rete passa in automatico a Offline (${selected.label.substringBefore(" ")})."
             online -> "Online Turbo attivo (Groq large-v3-turbo · Zero Data Retention): ~2s anche per audio lunghi, nessun dato salvato. Puoi scaricare un modello qui sotto come paracadute offline."
-            ready -> "Offline attivo: ${selected.label} (${selected.sizeLabel}). 100% sul telefono, zero internet."
+            ready -> "Offline attivo: ${selected.label} (${selected.sizeLabel}). Durante la trascrizione puoi comunque passare in diretta a ⚡ Online Turbo."
             else -> "Primo utilizzo Offline: tocca un modello qui sotto (oppure attiva ⚡ Online Turbo sopra per partire subito senza download)."
         }
 
@@ -344,7 +393,7 @@ class MainActivity : AppCompatActivity() {
                     setMargins(dp(4), 0, dp(4), 0)
                 }
                 setOnClickListener {
-                    if (isBusy) return@setOnClickListener
+                    if (isDownloadingModel) return@setOnClickListener
                     ModelManager.setSelectedModel(this@MainActivity, spec.id)
                     if (!ModelManager.isModelReady(this@MainActivity, spec)) {
                         startModelDownload(spec)
@@ -380,8 +429,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startModelDownload(spec: WhisperModelSpec, thenTranscribeUri: Uri? = null) {
-        if (isBusy) return
+        if (isDownloadingModel) return
+        isDownloadingModel = true
         isBusy = true
+        liveSwitchBtn.visibility = View.GONE
         progressBar.visibility = View.VISIBLE
         progressBar.isIndeterminate = false
         progressBar.progress = 0
@@ -396,6 +447,7 @@ class MainActivity : AppCompatActivity() {
                         progressLabel.text = "Scaricamento modello: $pct% ($doneMb / $totMb MB) — solo la prima volta"
                     }
                 }
+                isDownloadingModel = false
                 isBusy = false
                 progressBar.visibility = View.GONE
                 progressLabel.visibility = View.GONE
@@ -407,6 +459,7 @@ class MainActivity : AppCompatActivity() {
                     handleAudioUri(uriToRun)
                 }
             } catch (e: Exception) {
+                isDownloadingModel = false
                 isBusy = false
                 progressBar.visibility = View.GONE
                 progressLabel.text = "Errore download: ${e.message}"
@@ -415,11 +468,74 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun handleAudioUri(uri: Uri) {
-        if (isBusy) {
-            Toast.makeText(this, "Trascrizione già in corso…", Toast.LENGTH_SHORT).show()
+    /** Interrompe subito Whisper Offline (abort nativo C++) e lancia Online Turbo in diretta sullo stesso audio! */
+    private fun switchToOnlineLive() {
+        val raw = lastRawAudio
+        val uri = lastAudioUri
+        if (raw == null && uri == null) {
+            ModelManager.setOnlineTurbo(this, true)
+            refreshModelUi()
             return
         }
+        WhisperEngine.requestAbort()
+        activeJob?.cancel()
+        activeJob = null
+        isOfflineRunning = false
+
+        ModelManager.setOnlineTurbo(this, true)
+        refreshModelUi()
+
+        val sid = ++activeSessionId
+        val lang = ModelManager.getLanguage(this)
+        runOnlineTranscription(sid, uri, raw, lang)
+    }
+
+    /** Interrompe Online (o rilancia dopo Online) passando subito a Offline sullo stesso audio! */
+    private fun switchToOfflineLive() {
+        val uri = lastAudioUri
+        val spec = ModelManager.getSelectedModel(this)
+        if (uri == null) {
+            ModelManager.setOnlineTurbo(this, false)
+            refreshModelUi()
+            return
+        }
+        if (!ModelManager.isModelReady(this, spec)) {
+            ModelManager.setOnlineTurbo(this, false)
+            refreshModelUi()
+            pendingAudioUri = uri
+            startModelDownload(spec, uri)
+            return
+        }
+        activeJob?.cancel()
+        activeJob = null
+
+        ModelManager.setOnlineTurbo(this, false)
+        refreshModelUi()
+
+        val sid = ++activeSessionId
+        val lang = ModelManager.getLanguage(this)
+        runOfflineTranscription(sid, uri, spec, lang)
+    }
+
+    private fun handleAudioUri(uri: Uri) {
+        if (isDownloadingModel) {
+            pendingAudioUri = uri
+            Toast.makeText(this, "Attendi il completamento del download modello…", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        // Interrompe eventuale trascrizione precedente se arriva un nuovo vocale
+        if (isBusy) {
+            WhisperEngine.requestAbort()
+            activeJob?.cancel()
+            activeJob = null
+            isOfflineRunning = false
+        }
+
+        // Conserva riferimento + copia in RAM dei byte compressi per passaggio istantaneo Offline <-> Online!
+        lastRawAudio?.wipe()
+        lastRawAudio = null
+        lastAudioUri = uri
 
         val onlineMode = ModelManager.isOnlineTurbo(this)
         val spec = ModelManager.getSelectedModel(this)
@@ -427,67 +543,97 @@ class MainActivity : AppCompatActivity() {
 
         if (!onlineMode && !ModelManager.isModelReady(this, spec)) {
             pendingAudioUri = uri
-            Toast.makeText(this, "Scarico il modello offline (solo la prima volta)…", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Scarico il modello offline (o attiva ⚡ Online Turbo)…", Toast.LENGTH_LONG).show()
             startModelDownload(spec, uri)
             return
         }
 
+        val sid = ++activeSessionId
+        if (onlineMode) {
+            runOnlineTranscription(sid, uri, null, lang)
+        } else {
+            runOfflineTranscription(sid, uri, spec, lang)
+        }
+    }
+
+    private fun runOnlineTranscription(
+        sessionId: Long,
+        uri: Uri?,
+        cachedRaw: RawAudio?,
+        lang: String
+    ) {
         isBusy = true
+        isOfflineRunning = false
         currentTranscript = ""
         actionRow.visibility = View.GONE
+        retryOtherModeBtn.visibility = View.GONE
+        liveSwitchBtn.visibility = View.GONE
         progressBar.visibility = View.VISIBLE
         progressBar.isIndeterminate = true
         progressBar.progress = 0
         progressLabel.visibility = View.VISIBLE
+        progressLabel.text = "⚡ Invio cifrato Online Turbo (Zero Data Retention)…"
+        transcriptView.text = "Trascrizione rapida in corso…"
 
-        if (onlineMode) {
-            progressLabel.text = "⚡ Invio cifrato Online Turbo (Zero Data Retention)…"
-            transcriptView.text = "Trascrizione rapida in corso…"
-            scope.launch {
-                val t0 = System.currentTimeMillis()
-                try {
-                    val res = OnlineTranscriber.transcribe(this@MainActivity, uri, lang)
-                    val elapsed = (System.currentTimeMillis() - t0) / 1000.0
-                    currentTranscript = res.text.ifBlank { "(Nessun parlato rilevato nell'audio)" }
-                    val meta = String.format("⚡ Online Turbo in %.1fs · large-v3-turbo · 0 dati salvati", elapsed)
-
-                    transcriptView.text = currentTranscript
-                    actionRow.visibility = View.VISIBLE
-                    progressBar.progress = 100
-                    progressBar.visibility = View.GONE
-                    progressLabel.text = meta
-                    ModelManager.saveLastTranscript(this@MainActivity, currentTranscript, meta)
-                    isBusy = false
-                } catch (e: Exception) {
-                    // Fallback automatico trasparente a Offline se manca rete o limite raggiunto!
-                    if (ModelManager.isModelReady(this@MainActivity, spec)) {
-                        progressLabel.text = "Online non disponibile (${e.message ?: "rete"}) → passo a Offline…"
-                        isBusy = false
-                        runOfflineTranscription(uri, spec, lang, fallbackNote = "Fallback Offline · ")
-                    } else {
-                        progressBar.visibility = View.GONE
-                        progressLabel.text = "Errore Online Turbo"
-                        transcriptView.text = "Online non disponibile: ${e.message ?: "verifica connessione"}\n\nSuggerimento: scarica un modello Offline qui sotto per avere il paracadute automatico senza internet."
-                        isBusy = false
+        activeJob = scope.launch {
+            val t0 = System.currentTimeMillis()
+            try {
+                val raw = cachedRaw ?: run {
+                    val u = uri ?: throw IllegalStateException("File audio non disponibile")
+                    OnlineTranscriber.readRawAudio(this@MainActivity, u).also {
+                        if (activeSessionId == sessionId) lastRawAudio = it
                     }
                 }
-            }
-            return
-        }
+                val res = OnlineTranscriber.transcribeRaw(raw, lang)
+                if (activeSessionId != sessionId) return@launch
 
-        isBusy = false
-        runOfflineTranscription(uri, spec, lang)
+                val elapsed = (System.currentTimeMillis() - t0) / 1000.0
+                currentTranscript = res.text.ifBlank { "(Nessun parlato rilevato nell'audio)" }
+                lastRunWasOnline = true
+                val meta = String.format("⚡ Online Turbo in %.1fs · large-v3-turbo · 0 dati salvati", elapsed)
+
+                transcriptView.text = currentTranscript
+                actionRow.visibility = View.VISIBLE
+                updateRetryButton()
+                progressBar.progress = 100
+                progressBar.visibility = View.GONE
+                progressLabel.text = meta
+                ModelManager.saveLastTranscript(this@MainActivity, currentTranscript, meta)
+                isBusy = false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (activeSessionId != sessionId) return@launch
+                val spec = ModelManager.getSelectedModel(this@MainActivity)
+                if (uri != null && ModelManager.isModelReady(this@MainActivity, spec)) {
+                    progressLabel.text = "Online non disponibile (${e.message ?: "rete"}) → passo a Offline…"
+                    isBusy = false
+                    val nextSid = ++activeSessionId
+                    runOfflineTranscription(nextSid, uri, spec, lang, fallbackNote = "Fallback Offline · ")
+                } else {
+                    progressBar.visibility = View.GONE
+                    progressLabel.text = "Errore Online Turbo"
+                    transcriptView.text = "Online non disponibile: ${e.message ?: "verifica connessione"}\n\nSuggerimento: scarica un modello Offline qui sotto per avere il paracadute automatico senza internet."
+                    isBusy = false
+                }
+            }
+        }
     }
 
     private fun runOfflineTranscription(
+        sessionId: Long,
         uri: Uri,
         spec: WhisperModelSpec,
         lang: String,
         fallbackNote: String = ""
     ) {
         isBusy = true
+        isOfflineRunning = true
         currentTranscript = ""
         actionRow.visibility = View.GONE
+        retryOtherModeBtn.visibility = View.GONE
+        // Mostra subito il tasto live per saltare a Online Turbo senza aspettare la fine di Offline!
+        liveSwitchBtn.visibility = if (fallbackNote.isEmpty()) View.VISIBLE else View.GONE
         progressBar.visibility = View.VISIBLE
         progressBar.isIndeterminate = true
         progressBar.progress = 0
@@ -497,13 +643,27 @@ class MainActivity : AppCompatActivity() {
 
         val modelPath = ModelManager.modelFile(this, spec).absolutePath
 
-        scope.launch {
+        activeJob = scope.launch {
             try {
                 val totalStart = System.currentTimeMillis()
+                // In parallelo: cache byte compressi (per switch live istantaneo a Online!) + decode PCM + load modello
+                val rawCacheJob = async(Dispatchers.IO) {
+                    try {
+                        if (lastRawAudio == null) {
+                            val r = OnlineTranscriber.readRawAudio(this@MainActivity, uri)
+                            if (activeSessionId == sessionId) lastRawAudio = r else r.wipe()
+                        }
+                    } catch (_: Exception) {}
+                }
                 val decodeJob = async { AudioDecoder.decodeToMono16k(this@MainActivity, uri) }
                 val loadJob = async(Dispatchers.Default) { WhisperEngine.ensureLoaded(modelPath) }
 
                 val samples = decodeJob.await()
+                rawCacheJob.await()
+                if (activeSessionId != sessionId) {
+                    samples.fill(0f)
+                    return@launch
+                }
                 if (samples.isEmpty()) {
                     throw IllegalStateException("Audio vuoto o formato non leggibile")
                 }
@@ -518,6 +678,7 @@ class MainActivity : AppCompatActivity() {
 
                 val cb = object : WhisperProgressCallback {
                     override fun onProgress(percent: Int) {
+                        if (activeSessionId != sessionId) return
                         val p = percent.coerceIn(5, 99)
                         val elapsedSec = (System.currentTimeMillis() - transcribeStart) / 1000.0
                         val etaText = if (p >= 10 && elapsedSec >= 0.4) {
@@ -527,6 +688,7 @@ class MainActivity : AppCompatActivity() {
                             ""
                         }
                         runOnUiThread {
+                            if (activeSessionId != sessionId) return@runOnUiThread
                             progressBar.isIndeterminate = false
                             progressBar.progress = p
                             progressLabel.text = "${fallbackNote}Trascrizione: $p%$etaText (audio ${durationSec}s)"
@@ -534,20 +696,28 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     override fun onSegment(text: String) {
+                        if (activeSessionId != sessionId) return
                         val clean = text.trim()
                         if (clean.isNotEmpty()) {
                             if (liveBuilder.isNotEmpty()) liveBuilder.append(" ")
                             liveBuilder.append(clean)
                             val partial = liveBuilder.toString()
                             runOnUiThread {
-                                transcriptView.text = partial
+                                if (activeSessionId == sessionId) {
+                                    transcriptView.text = partial
+                                }
                             }
                         }
                     }
                 }
 
                 val ptr = loadJob.await()
+                if (activeSessionId != sessionId) {
+                    samples.fill(0f)
+                    return@launch
+                }
                 if (ptr == 0L) {
+                    samples.fill(0f)
                     throw IllegalStateException("Impossibile caricare il modello Whisper")
                 }
 
@@ -558,24 +728,55 @@ class MainActivity : AppCompatActivity() {
                     res.trim()
                 }
 
+                if (activeSessionId != sessionId) return@launch
+
                 val elapsed = ((System.currentTimeMillis() - totalStart) / 1000.0)
                 currentTranscript = text.ifBlank { "(Nessun parlato rilevato nell'audio)" }
+                lastRunWasOnline = false
                 val meta = String.format("✓ %sCompletata offline in %.1fs (audio %ds) · %s", fallbackNote, elapsed, durationSec, spec.label.substringBefore(" "))
 
                 transcriptView.text = currentTranscript
                 actionRow.visibility = View.VISIBLE
+                liveSwitchBtn.visibility = View.GONE
+                updateRetryButton()
                 progressBar.progress = 100
                 progressBar.visibility = View.GONE
                 progressLabel.text = meta
 
                 ModelManager.saveLastTranscript(this@MainActivity, currentTranscript, meta)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (activeSessionId != sessionId) return@launch
+                liveSwitchBtn.visibility = View.GONE
                 progressBar.visibility = View.GONE
                 progressLabel.text = "Errore trascrizione"
                 transcriptView.text = "Errore: ${e.message ?: "Impossibile leggere questo file audio"}"
             } finally {
-                isBusy = false
+                if (activeSessionId == sessionId) {
+                    isBusy = false
+                    isOfflineRunning = false
+                    liveSwitchBtn.visibility = View.GONE
+                }
             }
+        }
+    }
+
+    private fun updateRetryButton() {
+        val hasAudio = lastRawAudio != null || lastAudioUri != null
+        if (!hasAudio) {
+            retryOtherModeBtn.visibility = View.GONE
+            return
+        }
+        retryOtherModeBtn.visibility = View.VISIBLE
+        if (lastRunWasOnline) {
+            retryOtherModeBtn.text = "🔒 Rifai questo audio Offline"
+            retryOtherModeBtn.setTextColor(Color.parseColor("#34D399"))
+            retryOtherModeBtn.background = pillBg("#0D2B24", "#34D399", 10)
+        } else {
+            retryOtherModeBtn.text = "⚡ Rifai questo audio con Online Turbo"
+            retryOtherModeBtn.setTextColor(Color.parseColor("#38BDF8"))
+            retryOtherModeBtn.background = pillBg("#0C2438", "#38BDF8", 10)
         }
     }
 
@@ -587,10 +788,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun wipeTranscript() {
+        WhisperEngine.requestAbort()
+        activeJob?.cancel()
+        activeJob = null
+        activeSessionId++
+        isBusy = false
+        isOfflineRunning = false
+        lastRawAudio?.wipe()
+        lastRawAudio = null
+        lastAudioUri = null
+
         currentTranscript = ""
         ModelManager.clearLastTranscript(this)
         transcriptView.text = "Trascrizione cancellata.\n\nCondividi un nuovo vocale da WhatsApp verso Disint Voce."
         actionRow.visibility = View.GONE
+        retryOtherModeBtn.visibility = View.GONE
+        liveSwitchBtn.visibility = View.GONE
+        progressBar.visibility = View.GONE
         progressLabel.visibility = View.GONE
         Toast.makeText(this, "Trascrizione eliminata", Toast.LENGTH_SHORT).show()
     }
@@ -633,7 +847,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        WhisperEngine.requestAbort()
+        lastRawAudio?.wipe()
+        lastRawAudio = null
         scope.cancel()
-        // Mantiene WhisperEngine caldo in RAM a livello di processo per trascrizioni istantanee!
     }
 }

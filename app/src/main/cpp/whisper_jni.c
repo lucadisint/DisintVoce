@@ -1,5 +1,7 @@
 #include <jni.h>
 #include <android/log.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include "whisper.h"
@@ -8,6 +10,8 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
+static volatile sig_atomic_t g_abort_requested = 0;
+
 typedef struct {
     JNIEnv *env;
     jobject callbackObj;
@@ -15,9 +19,15 @@ typedef struct {
     jmethodID onSegmentMid;
 } CallbackBridge;
 
+static bool abort_cb(void *user_data) {
+    (void) user_data;
+    return g_abort_requested != 0;
+}
+
 static void progress_cb(struct whisper_context *ctx, struct whisper_state *state, int progress, void *user_data) {
     (void) ctx;
     (void) state;
+    if (g_abort_requested != 0) return;
     CallbackBridge *b = (CallbackBridge *) user_data;
     if (b && b->callbackObj && b->onProgressMid) {
         (*b->env)->CallVoidMethod(b->env, b->callbackObj, b->onProgressMid, (jint) progress);
@@ -26,6 +36,7 @@ static void progress_cb(struct whisper_context *ctx, struct whisper_state *state
 
 static void new_segment_cb(struct whisper_context *ctx, struct whisper_state *state, int n_new, void *user_data) {
     (void) state;
+    if (g_abort_requested != 0) return;
     CallbackBridge *b = (CallbackBridge *) user_data;
     if (!b || !b->callbackObj || !b->onSegmentMid) return;
 
@@ -34,6 +45,7 @@ static void new_segment_cb(struct whisper_context *ctx, struct whisper_state *st
     if (start < 0) start = 0;
 
     for (int i = start; i < n_segments; i++) {
+        if (g_abort_requested != 0) return;
         const char *seg = whisper_full_get_segment_text(ctx, i);
         if (seg && seg[0] != '\0') {
             jstring jseg = (*b->env)->NewStringUTF(b->env, seg);
@@ -43,6 +55,14 @@ static void new_segment_cb(struct whisper_context *ctx, struct whisper_state *st
             }
         }
     }
+}
+
+JNIEXPORT void JNICALL
+Java_it_disint_voce_WhisperNative_requestAbort(JNIEnv *env, jobject thiz) {
+    (void) env;
+    (void) thiz;
+    g_abort_requested = 1;
+    LOGI("Abort requested for active Whisper transcription");
 }
 
 JNIEXPORT jlong JNICALL
@@ -90,6 +110,8 @@ Java_it_disint_voce_WhisperNative_transcribe(
         return (*env)->NewStringUTF(env, "");
     }
 
+    g_abort_requested = 0;
+
     struct whisper_context *ctx = (struct whisper_context *) (intptr_t) ctxPtr;
     const char *lang = langStr ? (*env)->GetStringUTFChars(env, langStr, NULL) : "it";
     jfloat *samples = (*env)->GetFloatArrayElements(env, audioData, NULL);
@@ -121,15 +143,12 @@ Java_it_disint_voce_WhisperNative_transcribe(
     params.temperature = 0.0f;
     params.temperature_inc = 0.0f;
     params.suppress_blank = true;
+    params.abort_callback = abort_cb;
+    params.abort_callback_user_data = NULL;
 
-    // OTTIMIZZAZIONE CRITICA AUDIO BREVI:
-    // Di default Whisper elabora SEMPRE 30 secondi (audio_ctx = 1500 frame, O(N^2)!)
-    // anche per un vocale di 3-4 secondi.
-    // Riducendo audio_ctx (multiplo di 256 per flash_attn, con margine +2s) per audio < 20s
-    // l'encoder diventa 3x-6x più veloce mantenendo la stessa identica precisione!
     int maxCtx = whisper_n_audio_ctx(ctx);
     if (audioSec > 0.05 && audioSec < 20.0 && maxCtx >= 1500) {
-        int needed = (int) (nSamples / 320) + 96; // 50 frame/s + ~2s margine sicurezza
+        int needed = (int) (nSamples / 320) + 96;
         int aligned = ((needed + 255) / 256) * 256;
         if (aligned < 256) aligned = 256;
         if (aligned < 1280) {
@@ -158,8 +177,8 @@ Java_it_disint_voce_WhisperNative_transcribe(
         (*env)->ReleaseStringUTFChars(env, langStr, lang);
     }
 
-    if (rc != 0) {
-        LOGE("whisper_full failed with code %d", rc);
+    if (rc != 0 || g_abort_requested != 0) {
+        LOGI("whisper_full stopped (rc=%d, aborted=%d)", rc, (int) g_abort_requested);
         return (*env)->NewStringUTF(env, "");
     }
 

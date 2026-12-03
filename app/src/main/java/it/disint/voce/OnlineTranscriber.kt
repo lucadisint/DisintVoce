@@ -10,6 +10,15 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 
+data class RawAudio(
+    val bytes: ByteArray,
+    val ext: String
+) {
+    fun wipe() {
+        bytes.fill(0)
+    }
+}
+
 data class OnlineResult(
     val text: String,
     val serverMs: Int,
@@ -21,15 +30,23 @@ object OnlineTranscriber {
     private const val APP_TOKEN = "DisintVoce-v13-k9p2m7"
     private const val MAX_BYTES = 20 * 1024 * 1024
 
-    suspend fun transcribe(ctx: Context, uri: Uri, lang: String): OnlineResult = withContext(Dispatchers.IO) {
+    suspend fun readRawAudio(ctx: Context, uri: Uri): RawAudio = withContext(Dispatchers.IO) {
         val bytes = ctx.contentResolver.openInputStream(uri)?.use { input ->
             val raw = input.readBytes()
             if (raw.isEmpty()) throw IllegalStateException("File audio vuoto")
             if (raw.size > MAX_BYTES) throw IllegalStateException("Audio troppo grande (> 20 MB)")
             raw
         } ?: throw IllegalStateException("Impossibile leggere il file audio")
-
         val ext = detectExtension(ctx, uri, bytes)
+        RawAudio(bytes, ext)
+    }
+
+    suspend fun transcribeRaw(raw: RawAudio, lang: String): OnlineResult = withContext(Dispatchers.IO) {
+        val bytes = raw.bytes
+        if (bytes.isEmpty()) throw IllegalStateException("File audio vuoto")
+        if (bytes.size > MAX_BYTES) throw IllegalStateException("Audio troppo grande (> 20 MB)")
+
+        val ext = raw.ext
         val mime = when (ext) {
             "m4a" -> "audio/mp4"
             "mp3" -> "audio/mpeg"
@@ -55,12 +72,10 @@ object OnlineTranscriber {
 
         try {
             DataOutputStream(conn.outputStream).use { out ->
-                // Campo lang
                 out.writeBytes("--$boundary\r\n")
                 out.writeBytes("Content-Disposition: form-data; name=\"lang\"\r\n\r\n")
                 out.writeBytes("$lang\r\n")
 
-                // Campo file audio
                 out.writeBytes("--$boundary\r\n")
                 out.writeBytes("Content-Disposition: form-data; name=\"audio\"; filename=\"voice.$ext\"\r\n")
                 out.writeBytes("Content-Type: $mime\r\n\r\n")
@@ -68,9 +83,6 @@ object OnlineTranscriber {
                 out.writeBytes("\r\n--$boundary--\r\n")
                 out.flush()
             }
-
-            // Azzera subito il buffer audio in RAM
-            bytes.fill(0)
 
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -96,46 +108,28 @@ object OnlineTranscriber {
                 kbUploaded = (bytes.size / 1024).coerceAtLeast(1)
             )
         } finally {
-            bytes.fill(0)
             conn.disconnect()
         }
     }
 
     private fun detectExtension(ctx: Context, uri: Uri, bytes: ByteArray): String {
-        // 1) Controlla magic bytes (affidabile al 100% anche per URI content:// di WhatsApp senza estensione!)
         if (bytes.size >= 12) {
-            // Ogg / Opus (WhatsApp)
             if (bytes[0] == 'O'.code.toByte() && bytes[1] == 'g'.code.toByte() &&
                 bytes[2] == 'g'.code.toByte() && bytes[3] == 'S'.code.toByte()
-            ) {
-                return "ogg"
-            }
-            // WAV (RIFF....WAVE)
+            ) return "ogg"
             if (bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
                 bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte()
-            ) {
-                return "wav"
-            }
-            // MP4 / M4A (....ftyp)
+            ) return "wav"
             if (bytes[4] == 'f'.code.toByte() && bytes[5] == 't'.code.toByte() &&
                 bytes[6] == 'y'.code.toByte() && bytes[7] == 'p'.code.toByte()
-            ) {
-                return "m4a"
-            }
-            // FLAC (fLaC)
+            ) return "m4a"
             if (bytes[0] == 'f'.code.toByte() && bytes[1] == 'L'.code.toByte() &&
                 bytes[2] == 'a'.code.toByte() && bytes[3] == 'C'.code.toByte()
-            ) {
-                return "flac"
-            }
-            // MP3 (ID3 or sync word 0xFF 0xFB / 0xF3 / 0xF2)
+            ) return "flac"
             if ((bytes[0] == 'I'.code.toByte() && bytes[1] == 'D'.code.toByte() && bytes[2] == '3'.code.toByte()) ||
                 (bytes[0] == 0xFF.toByte() && (bytes[1].toInt() and 0xE0) == 0xE0)
-            ) {
-                return "mp3"
-            }
+            ) return "mp3"
         }
-        // 2) Controlla MIME type dal ContentResolver
         val mime = ctx.contentResolver.getType(uri)?.lowercase().orEmpty()
         return when {
             mime.contains("ogg") || mime.contains("opus") -> "ogg"
