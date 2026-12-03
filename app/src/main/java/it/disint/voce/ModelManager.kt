@@ -25,6 +25,13 @@ object ModelManager {
 
     val MODELS = listOf(
         WhisperModelSpec(
+            id = "tiny_q5",
+            label = "Turbo (Istantaneo)",
+            sizeLabel = "~31 MB",
+            fileName = "ggml-tiny-q5_1.bin",
+            url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin"
+        ),
+        WhisperModelSpec(
             id = "base_q5",
             label = "Veloce (Consigliato)",
             sizeLabel = "~57 MB",
@@ -42,7 +49,7 @@ object ModelManager {
 
     fun getSelectedModel(ctx: Context): WhisperModelSpec {
         val id = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_MODEL, "base_q5")
-        return MODELS.firstOrNull { it.id == id } ?: MODELS.first()
+        return MODELS.firstOrNull { it.id == id } ?: MODELS[1]
     }
 
     fun setSelectedModel(ctx: Context, id: String) {
@@ -86,7 +93,7 @@ object ModelManager {
 
     fun isModelReady(ctx: Context, spec: WhisperModelSpec = getSelectedModel(ctx)): Boolean {
         val f = modelFile(ctx, spec)
-        return f.exists() && f.length() > 20_000_000L
+        return f.exists() && f.length() > 15_000_000L
     }
 
     suspend fun downloadModel(

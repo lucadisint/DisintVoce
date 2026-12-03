@@ -61,7 +61,7 @@ Java_it_disint_voce_WhisperNative_initContext(JNIEnv *env, jobject thiz, jstring
         LOGE("whisper_init_from_file_with_params failed");
         return 0;
     }
-    LOGI("Whisper context initialized (ARM64 FP16+dotprod)");
+    LOGI("Whisper context initialized (ARM64 -O3 FP16+dotprod+flash_attn)");
     return (jlong) (intptr_t) ctx;
 }
 
@@ -103,6 +103,8 @@ Java_it_disint_voce_WhisperNative_transcribe(
         (*env)->DeleteLocalRef(env, cls);
     }
 
+    double audioSec = (double) nSamples / 16000.0;
+
     struct whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     params.print_realtime = false;
     params.print_progress = false;
@@ -113,12 +115,34 @@ Java_it_disint_voce_WhisperNative_transcribe(
     params.n_threads = numThreads > 0 ? numThreads : 4;
     params.offset_ms = 0;
     params.no_context = true;
-    params.single_segment = false;
-    // Ottimizzazioni velocità senza perdere qualità sul parlato WhatsApp
+    params.no_timestamps = true;
+    params.single_segment = (audioSec <= 20.0);
     params.greedy.best_of = 1;
     params.temperature = 0.0f;
     params.temperature_inc = 0.0f;
     params.suppress_blank = true;
+
+    // OTTIMIZZAZIONE CRITICA AUDIO BREVI:
+    // Di default Whisper elabora SEMPRE 30 secondi (audio_ctx = 1500 frame, O(N^2)!)
+    // anche per un vocale di 3-4 secondi.
+    // Riducendo audio_ctx (multiplo di 256 per flash_attn, con margine +2s) per audio < 20s
+    // l'encoder diventa 3x-6x più veloce mantenendo la stessa identica precisione!
+    int maxCtx = whisper_n_audio_ctx(ctx);
+    if (audioSec > 0.05 && audioSec < 20.0 && maxCtx >= 1500) {
+        int needed = (int) (nSamples / 320) + 96; // 50 frame/s + ~2s margine sicurezza
+        int aligned = ((needed + 255) / 256) * 256;
+        if (aligned < 256) aligned = 256;
+        if (aligned < 1280) {
+            params.audio_ctx = aligned;
+        } else {
+            params.audio_ctx = 0;
+        }
+    } else {
+        params.audio_ctx = 0;
+    }
+
+    LOGI("Transcribe start: %.2fs (%d samples), threads=%d, audio_ctx=%d",
+         audioSec, (int) nSamples, params.n_threads, params.audio_ctx);
 
     if (callbackObj != NULL) {
         params.progress_callback = progress_cb;

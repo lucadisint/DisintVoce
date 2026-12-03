@@ -24,8 +24,6 @@ import kotlin.math.roundToInt
 class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
-    private var whisperCtxPtr: Long = 0L
-    private var loadedModelPath: String? = null
     private var pendingAudioUri: Uri? = null
     private var isBusy: Boolean = false
     private var currentTranscript: String = ""
@@ -211,7 +209,20 @@ class MainActivity : AppCompatActivity() {
 
         restoreLastTranscript()
         refreshModelUi()
+        prewarmSelectedModel()
         extractSharedAudio(intent)?.let { handleAudioUri(it) }
+    }
+
+    private fun prewarmSelectedModel() {
+        val spec = ModelManager.getSelectedModel(this)
+        if (!ModelManager.isModelReady(this, spec)) return
+        val path = ModelManager.modelFile(this, spec).absolutePath
+        if (WhisperEngine.isLoaded(path)) return
+        scope.launch(Dispatchers.Default) {
+            try {
+                WhisperEngine.ensureLoaded(path)
+            } catch (_: Exception) {}
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -256,7 +267,7 @@ class MainActivity : AppCompatActivity() {
         statusBadge.background = if (ready) pillBg("#0D2B24", "#34D399", 16) else pillBg("#2B210B", "#FBBF24", 16)
 
         modelStatusText.text = if (ready) {
-            "Attivo: ${selected.label} (${selected.sizeLabel}). Per massima velocità usa 'Veloce (~57 MB)'."
+            "Attivo: ${selected.label} (${selected.sizeLabel}). 'Veloce' (~57 MB) è ideale su S23/smartphone; 'Turbo' (~31 MB) è istantaneo."
         } else {
             "Primo utilizzo: tocca un modello per scaricarlo 1 volta sola sul telefono (poi 100% offline)."
         }
@@ -284,6 +295,7 @@ class MainActivity : AppCompatActivity() {
                         startModelDownload(spec)
                     } else {
                         refreshModelUi()
+                        prewarmSelectedModel()
                     }
                 }
             })
@@ -376,24 +388,29 @@ class MainActivity : AppCompatActivity() {
 
         scope.launch {
             try {
-                val samples = AudioDecoder.decodeToMono16k(this@MainActivity, uri)
+                val totalStart = System.currentTimeMillis()
+                // Decodifica audio e caricamento modello in parallelo!
+                val decodeJob = async { AudioDecoder.decodeToMono16k(this@MainActivity, uri) }
+                val loadJob = async(Dispatchers.Default) { WhisperEngine.ensureLoaded(modelPath) }
+
+                val samples = decodeJob.await()
                 if (samples.isEmpty()) {
                     throw IllegalStateException("Audio vuoto o formato non leggibile")
                 }
 
                 val durationSec = (samples.size / 16000.0).toInt().coerceAtLeast(1)
                 progressBar.isIndeterminate = false
-                progressBar.progress = 2
-                progressLabel.text = "Caricamento motore… (audio ${durationSec}s)"
+                progressBar.progress = 5
+                progressLabel.text = "Trascrizione offline… (audio ${durationSec}s)"
 
                 val liveBuilder = StringBuilder()
                 val transcribeStart = System.currentTimeMillis()
 
                 val cb = object : WhisperProgressCallback {
                     override fun onProgress(percent: Int) {
-                        val p = percent.coerceIn(1, 99)
+                        val p = percent.coerceIn(5, 99)
                         val elapsedSec = (System.currentTimeMillis() - transcribeStart) / 1000.0
-                        val etaText = if (p >= 5 && elapsedSec >= 0.4) {
+                        val etaText = if (p >= 10 && elapsedSec >= 0.4) {
                             val rem = ((elapsedSec * (100 - p)) / p).roundToInt().coerceAtLeast(1)
                             " · ~${rem}s rimanenti"
                         } else {
@@ -419,25 +436,20 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                val ptr = loadJob.await()
+                if (ptr == 0L) {
+                    throw IllegalStateException("Impossibile caricare il modello Whisper")
+                }
+
                 val text = withContext(Dispatchers.Default) {
-                    if (whisperCtxPtr == 0L || loadedModelPath != modelPath) {
-                        if (whisperCtxPtr != 0L) {
-                            WhisperNative.freeContext(whisperCtxPtr)
-                            whisperCtxPtr = 0L
-                        }
-                        whisperCtxPtr = WhisperNative.initContext(modelPath)
-                        loadedModelPath = modelPath
-                    }
-                    if (whisperCtxPtr == 0L) {
-                        throw IllegalStateException("Impossibile caricare il modello Whisper")
-                    }
-                    val threads = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
-                    val res = WhisperNative.transcribe(whisperCtxPtr, threads, lang, samples, cb)
+                    // 4 thread restano 100% sui core Performance/Big (zero stalli sui core Efficiency!)
+                    val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+                    val res = WhisperEngine.transcribe(modelPath, threads, lang, samples, cb)
                     samples.fill(0f)
                     res.trim()
                 }
 
-                val elapsed = ((System.currentTimeMillis() - transcribeStart) / 1000.0)
+                val elapsed = ((System.currentTimeMillis() - totalStart) / 1000.0)
                 currentTranscript = text.ifBlank { "(Nessun parlato rilevato nell'audio)" }
                 val meta = String.format("✓ Completata offline in %.1fs (audio %ds) · %s", elapsed, durationSec, spec.label.substringBefore(" "))
 
@@ -514,9 +526,6 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         scope.cancel()
-        if (whisperCtxPtr != 0L) {
-            WhisperNative.freeContext(whisperCtxPtr)
-            whisperCtxPtr = 0L
-        }
+        // Mantiene WhisperEngine caldo in RAM a livello di processo per trascrizioni istantanee!
     }
 }

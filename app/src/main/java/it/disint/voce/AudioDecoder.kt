@@ -52,13 +52,14 @@ object AudioDecoder {
 
             val pcmOut = ByteArrayOutputStream(256 * 1024)
             val bufferInfo = MediaCodec.BufferInfo()
+            var scratch = ByteArray(16 * 1024)
             var inputDone = false
             var outputDone = false
 
             try {
                 while (!outputDone) {
                     if (!inputDone) {
-                        val inIdx = codec.dequeueInputBuffer(10_000)
+                        val inIdx = codec.dequeueInputBuffer(2_000)
                         if (inIdx >= 0) {
                             val inBuf = codec.getInputBuffer(inIdx)!!
                             val sampleSize = extractor.readSampleData(inBuf, 0)
@@ -72,16 +73,18 @@ object AudioDecoder {
                         }
                     }
 
-                    val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000)
+                    val outIdx = codec.dequeueOutputBuffer(bufferInfo, 2_000)
                     when {
                         outIdx >= 0 -> {
                             val outBuf = codec.getOutputBuffer(outIdx)
                             if (outBuf != null && bufferInfo.size > 0) {
                                 outBuf.position(bufferInfo.offset)
                                 outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                val chunk = ByteArray(bufferInfo.size)
-                                outBuf.get(chunk)
-                                pcmOut.write(chunk)
+                                if (scratch.size < bufferInfo.size) {
+                                    scratch = ByteArray(bufferInfo.size)
+                                }
+                                outBuf.get(scratch, 0, bufferInfo.size)
+                                pcmOut.write(scratch, 0, bufferInfo.size)
                             }
                             codec.releaseOutputBuffer(outIdx, false)
                             if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
