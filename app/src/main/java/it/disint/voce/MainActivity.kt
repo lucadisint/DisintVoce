@@ -173,17 +173,16 @@ class MainActivity : AppCompatActivity() {
         actionRow.addView(btnClear)
         resultCard.addView(actionRow)
 
-        retryOtherModeBtn = makeActionButton("⚡ Rifai questo audio con Online Turbo", "#0C2438", Color.parseColor("#38BDF8")).apply {
+        retryOtherModeBtn = makeActionButton("⚡ Rifai questo audio con Online Turbo", "#0C2438", Color.parseColor("#38BDF8")) {
+            if (lastRunWasOnline) {
+                switchToOfflineLive()
+            } else {
+                switchToOnlineLive()
+            }
+        }.apply {
             visibility = View.GONE
             background = pillBg("#0C2438", "#38BDF8", 10)
             (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
-            setOnClickListener {
-                if (lastRunWasOnline) {
-                    switchToOfflineLive()
-                } else {
-                    switchToOnlineLive()
-                }
-            }
         }
         resultCard.addView(retryOtherModeBtn)
         body.addView(resultCard)
