@@ -8,6 +8,8 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
+enum class EngineMode { AUTO, OFFLINE, ONLINE }
+
 data class WhisperModelSpec(
     val id: String,
     val label: String,
@@ -20,6 +22,7 @@ object ModelManager {
     private const val PREFS = "disint_voce_model_prefs"
     private const val KEY_LANG = "selected_lang"
     private const val KEY_ONLINE = "use_online_turbo"
+    private const val KEY_ENGINE_MODE = "engine_mode_v2"
     private const val KEY_LAST_TEXT = "last_transcript_text"
     private const val KEY_LAST_META = "last_transcript_meta"
     private const val KEY_LAST_DURATION = "last_transcript_dur"
@@ -42,11 +45,25 @@ object ModelManager {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_LANG, lang).apply()
     }
 
-    fun isOnlineTurbo(ctx: Context): Boolean =
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ONLINE, false)
+    fun getEngineMode(ctx: Context): EngineMode {
+        val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_ENGINE_MODE, null)
+        if (raw != null) {
+            return runCatching { EngineMode.valueOf(raw) }.getOrDefault(EngineMode.AUTO)
+        }
+        return EngineMode.AUTO
+    }
+
+    fun setEngineMode(ctx: Context, mode: EngineMode) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_ENGINE_MODE, mode.name)
+            .putBoolean(KEY_ONLINE, mode == EngineMode.ONLINE)
+            .apply()
+    }
+
+    fun isOnlineTurbo(ctx: Context): Boolean = getEngineMode(ctx) == EngineMode.ONLINE
 
     fun setOnlineTurbo(ctx: Context, enabled: Boolean) {
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_ONLINE, enabled).apply()
+        setEngineMode(ctx, if (enabled) EngineMode.ONLINE else EngineMode.OFFLINE)
     }
 
     fun getLastTranscript(ctx: Context): Triple<String, String, String> {

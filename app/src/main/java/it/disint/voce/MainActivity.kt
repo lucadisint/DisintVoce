@@ -7,6 +7,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -47,6 +48,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var wavePrimaryText: TextView
     private lateinit var waveSubText: TextView
 
+    private lateinit var btnModeAuto: TextView
     private lateinit var btnModeOffline: TextView
     private lateinit var btnModeTurbo: TextView
     private lateinit var liveSwitchBtn: TextView
@@ -178,7 +180,7 @@ class MainActivity : AppCompatActivity() {
         waveBox.addView(waveReadoutCol)
         mainCol.addView(waveBox)
 
-        // 3) MODE TOGGLE: 🔒 Offline (181 MB) | ⚡ Online Turbo
+        // 3) MODE TOGGLE: ✨ Auto (≤10s/3s) | 🔒 Offline | ⚡ Online
         val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -186,14 +188,32 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(10) }
         }
-        btnModeOffline = TextView(this).apply {
-            text = "🔒 Offline · Alta"
+        btnModeAuto = TextView(this).apply {
+            text = "✨ Auto"
             gravity = Gravity.CENTER
-            textSize = 13.5f
+            textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(10), dp(11), dp(10), dp(11))
+            setPadding(dp(8), dp(11), dp(8), dp(11))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(5)
+                rightMargin = dp(4)
+            }
+            setOnClickListener {
+                if (isDownloadingModel) return@setOnClickListener
+                ModelManager.setEngineMode(this@MainActivity, EngineMode.AUTO)
+                refreshStudioChrome()
+                if (ModelManager.isModelReady(this@MainActivity)) prewarmOfflineModel()
+                Toast.makeText(this@MainActivity, "Auto: ≤10s offline (max 3s), poi Online Turbo", Toast.LENGTH_SHORT).show()
+            }
+        }
+        btnModeOffline = TextView(this).apply {
+            text = "🔒 Offline"
+            gravity = Gravity.CENTER
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), dp(11), dp(8), dp(11))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(3)
+                rightMargin = dp(3)
             }
             setOnClickListener {
                 if (isDownloadingModel) return@setOnClickListener
@@ -201,7 +221,7 @@ class MainActivity : AppCompatActivity() {
                     switchToOfflineLive()
                     return@setOnClickListener
                 }
-                ModelManager.setOnlineTurbo(this@MainActivity, false)
+                ModelManager.setEngineMode(this@MainActivity, EngineMode.OFFLINE)
                 refreshStudioChrome()
                 if (ModelManager.isModelReady(this@MainActivity)) {
                     prewarmOfflineModel()
@@ -209,24 +229,25 @@ class MainActivity : AppCompatActivity() {
             }
         }
         btnModeTurbo = TextView(this).apply {
-            text = "⚡ Online Turbo"
+            text = "⚡ Online"
             gravity = Gravity.CENTER
-            textSize = 13.5f
+            textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(10), dp(11), dp(10), dp(11))
+            setPadding(dp(8), dp(11), dp(8), dp(11))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                leftMargin = dp(5)
+                leftMargin = dp(4)
             }
             setOnClickListener {
                 if (isDownloadingModel) return@setOnClickListener
                 if (isBusy && isOfflineRunning && (lastRawAudio != null || lastAudioUri != null)) {
-                    switchToOnlineLive()
+                    switchToOnlineLive(keepMode = false)
                     return@setOnClickListener
                 }
-                ModelManager.setOnlineTurbo(this@MainActivity, true)
+                ModelManager.setEngineMode(this@MainActivity, EngineMode.ONLINE)
                 refreshStudioChrome()
             }
         }
+        modeRow.addView(btnModeAuto)
         modeRow.addView(btnModeOffline)
         modeRow.addView(btnModeTurbo)
         mainCol.addView(modeRow)
@@ -416,7 +437,7 @@ class MainActivity : AppCompatActivity() {
 
         restoreLastTranscript()
         refreshStudioChrome()
-        if (!ModelManager.isOnlineTurbo(this) && ModelManager.isModelReady(this)) {
+        if (ModelManager.getEngineMode(this) != EngineMode.ONLINE && ModelManager.isModelReady(this)) {
             prewarmOfflineModel()
         }
         extractSharedAudio(intent)?.let { handleAudioUri(it) }
@@ -456,56 +477,73 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showIdlePlaceholder() {
+        val mode = ModelManager.getEngineMode(this)
         currentTranscript = ""
         lastDurationLabel = ""
         cardMetaText.text = "IN ATTESA DI UN VOCALE"
         transcriptView.setTextColor(Color.parseColor("#94A3B8"))
         transcriptView.text =
-            "Condividi un messaggio vocale da WhatsApp verso Disint Voce, oppure tocca 📂 File qui sotto.\n\n• 🔒 Offline: motore Alta qualità (181 MB) 100% sul telefono\n• ⚡ Online Turbo: ~2s anche su vocali da 3–4 minuti (0 dati salvati)"
+            "Condividi un messaggio vocale da WhatsApp verso Disint Voce, oppure tocca 📂 File qui sotto.\n\n• ✨ Auto: fino a 10s in locale (se >3s passa subito Online); da 11s in su parte diretto Online Turbo\n• 🔒 Offline: 100% sul telefono (181 MB)\n• ⚡ Online: sempre Online Turbo (~1s · 0 dati salvati)"
         wavePrimaryText.text = "READY"
-        waveSubText.text = if (ModelManager.isOnlineTurbo(this)) "ZDR" else "181 MB"
-        waveformView.setMode(WaveformView.State.IDLE, ModelManager.isOnlineTurbo(this))
+        waveSubText.text = when (mode) {
+            EngineMode.AUTO -> "AUTO ≤10s"
+            EngineMode.ONLINE -> "ZDR"
+            EngineMode.OFFLINE -> "181 MB"
+        }
+        waveformView.setMode(WaveformView.State.IDLE, mode != EngineMode.OFFLINE)
     }
 
     private fun refreshStudioChrome() {
-        val online = ModelManager.isOnlineTurbo(this)
+        val mode = ModelManager.getEngineMode(this)
         val offlineReady = ModelManager.isModelReady(this)
         val lang = ModelManager.getLanguage(this).uppercase()
 
         langPill.text = "$lang · ${if (offlineReady) "181 MB ✓" else "181 MB"}"
 
-        // Mode buttons styling
-        if (online) {
-            btnModeTurbo.setTextColor(Color.parseColor("#38BDF8"))
-            btnModeTurbo.background = pillBg("#0D263B", "#38BDF8", 13, strokeDp = 2)
-            btnModeOffline.setTextColor(Color.parseColor("#94A3B8"))
-            btnModeOffline.background = pillBg("#111827", "#1F2937", 13, strokeDp = 1)
-        } else {
-            btnModeOffline.setTextColor(Color.parseColor("#34D399"))
-            btnModeOffline.background = pillBg("#0A2922", "#34D399", 13, strokeDp = 2)
-            btnModeTurbo.setTextColor(Color.parseColor("#94A3B8"))
-            btnModeTurbo.background = pillBg("#111827", "#1F2937", 13, strokeDp = 1)
+        fun styleBtn(btn: TextView, active: Boolean, activeText: String, activeBg: String, activeStroke: String) {
+            if (active) {
+                btn.setTextColor(Color.parseColor(activeText))
+                btn.background = pillBg(activeBg, activeStroke, 13, strokeDp = 2)
+            } else {
+                btn.setTextColor(Color.parseColor("#94A3B8"))
+                btn.background = pillBg("#111827", "#1F2937", 13, strokeDp = 1)
+            }
         }
+        styleBtn(btnModeAuto, mode == EngineMode.AUTO, "#C084FC", "#21153A", "#A855F7")
+        styleBtn(btnModeOffline, mode == EngineMode.OFFLINE, "#34D399", "#0A2922", "#34D399")
+        styleBtn(btnModeTurbo, mode == EngineMode.ONLINE, "#38BDF8", "#0D263B", "#38BDF8")
 
-        // Dynamic studio borders (emerald in Offline, cyan in Turbo)
-        val accentHex = if (online) "#38BDF8" else "#34D399"
-        val borderSoftHex = if (online) "#1F4463" else "#174A3C"
+        val isCyan = (mode == EngineMode.ONLINE) || (isBusy && !isOfflineRunning)
+        val isPurple = (mode == EngineMode.AUTO && !isBusy)
+        val accentHex = when {
+            isPurple -> "#A855F7"
+            isCyan -> "#38BDF8"
+            else -> "#34D399"
+        }
+        val borderSoftHex = when {
+            isPurple -> "#3B2667"
+            isCyan -> "#1F4463"
+            else -> "#174A3C"
+        }
         waveBox.background = pillBg("#060A12", borderSoftHex, 18)
         transcriptCard.background = pillBg("#111827", borderSoftHex, 20)
         wavePrimaryText.setTextColor(Color.parseColor(accentHex))
 
-        // Download strip only if Offline selected & 181 MB model missing (or currently downloading)
-        downloadBox.visibility = if ((!online && !offlineReady) || isDownloadingModel) View.VISIBLE else View.GONE
+        // Download strip solo se Offline o Auto e il modello 181 MB non è ancora scaricato
+        downloadBox.visibility = if ((mode != EngineMode.ONLINE && !offlineReady) || isDownloadingModel) View.VISIBLE else View.GONE
         if (!isDownloadingModel && !offlineReady) {
             downloadProgress.visibility = View.GONE
             downloadBtn.visibility = View.VISIBLE
-            downloadText.text = "Modello Offline Alta qualità (181 MB) da scaricare 1 sola volta (oppure usa ⚡ Online Turbo subito)."
+            downloadText.text = if (mode == EngineMode.AUTO) {
+                "Scarica il modello 181 MB (1 sola volta) per trascrivere i vocali ≤10s gratis in locale. Nel frattempo Auto usa ⚡ Online."
+            } else {
+                "Modello Offline Alta qualità (181 MB) da scaricare 1 sola volta (oppure usa ⚡ Online subito)."
+            }
         }
 
-        // Copy button highlight when transcript exists
         val hasText = currentTranscript.isNotBlank() && !isBusy
         if (hasText) {
-            dockCopyBtn.setTextColor(if (online) Color.parseColor("#082F49") else Color.parseColor("#052E16"))
+            dockCopyBtn.setTextColor(if (isCyan) Color.parseColor("#082F49") else if (isPurple) Color.WHITE else Color.parseColor("#052E16"))
             dockCopyBtn.background = pillBg(accentHex, accentHex, 12)
         } else {
             dockCopyBtn.setTextColor(Color.parseColor("#64748B"))
@@ -514,9 +552,13 @@ class MainActivity : AppCompatActivity() {
 
         if (!isBusy) {
             val state = if (currentTranscript.isNotBlank()) WaveformView.State.RESULT else WaveformView.State.IDLE
-            waveformView.setMode(state, online)
+            waveformView.setMode(state, mode != EngineMode.OFFLINE)
             if (currentTranscript.isBlank()) {
-                waveSubText.text = if (online) "ZDR" else "181 MB"
+                waveSubText.text = when (mode) {
+                    EngineMode.AUTO -> "AUTO ≤10s"
+                    EngineMode.ONLINE -> "ZDR"
+                    EngineMode.OFFLINE -> "181 MB"
+                }
             }
         }
     }
@@ -577,11 +619,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun switchToOnlineLive() {
+    private fun probeAudioDurationSec(uri: Uri): Int? {
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(this, uri)
+            val durMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+            if (durMs != null && durMs > 0L) (durMs / 1000.0).roundToInt().coerceAtLeast(1) else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { mmr.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun switchToOnlineLive(keepMode: Boolean = true, reasonNote: String = "") {
         val raw = lastRawAudio
         val uri = lastAudioUri
         if (raw == null && uri == null) {
-            ModelManager.setOnlineTurbo(this, true)
+            if (!keepMode) ModelManager.setEngineMode(this, EngineMode.ONLINE)
             refreshStudioChrome()
             return
         }
@@ -590,23 +645,23 @@ class MainActivity : AppCompatActivity() {
         activeJob = null
         isOfflineRunning = false
 
-        ModelManager.setOnlineTurbo(this, true)
+        if (!keepMode) ModelManager.setEngineMode(this, EngineMode.ONLINE)
         refreshStudioChrome()
 
         val sid = ++activeSessionId
         val lang = ModelManager.getLanguage(this)
-        runOnlineTranscription(sid, uri, raw, lang)
+        runOnlineTranscription(sid, uri, raw, lang, reasonNote)
     }
 
-    private fun switchToOfflineLive() {
+    private fun switchToOfflineLive(keepMode: Boolean = false) {
         val uri = lastAudioUri
         if (uri == null) {
-            ModelManager.setOnlineTurbo(this, false)
+            if (!keepMode) ModelManager.setEngineMode(this, EngineMode.OFFLINE)
             refreshStudioChrome()
             return
         }
         if (!ModelManager.isModelReady(this)) {
-            ModelManager.setOnlineTurbo(this, false)
+            if (!keepMode) ModelManager.setEngineMode(this, EngineMode.OFFLINE)
             refreshStudioChrome()
             pendingAudioUri = uri
             startModelDownload(uri)
@@ -615,12 +670,12 @@ class MainActivity : AppCompatActivity() {
         activeJob?.cancel()
         activeJob = null
 
-        ModelManager.setOnlineTurbo(this, false)
+        if (!keepMode) ModelManager.setEngineMode(this, EngineMode.OFFLINE)
         refreshStudioChrome()
 
         val sid = ++activeSessionId
         val lang = ModelManager.getLanguage(this)
-        runOfflineTranscription(sid, uri, lang)
+        runOfflineTranscription(sid, uri, lang, autoTimeoutMs = 0L)
     }
 
     private fun handleAudioUri(uri: Uri) {
@@ -641,21 +696,34 @@ class MainActivity : AppCompatActivity() {
         lastRawAudio = null
         lastAudioUri = uri
 
-        val onlineMode = ModelManager.isOnlineTurbo(this)
+        val mode = ModelManager.getEngineMode(this)
         val lang = ModelManager.getLanguage(this)
+        val offlineReady = ModelManager.isModelReady(this)
 
-        if (!onlineMode && !ModelManager.isModelReady(this)) {
+        if (mode == EngineMode.OFFLINE && !offlineReady) {
             pendingAudioUri = uri
-            Toast.makeText(this, "Scarico motore Offline 181 MB (o tocca ⚡ Online Turbo)", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Scarico motore Offline 181 MB (o tocca ⚡ Online)", Toast.LENGTH_LONG).show()
             startModelDownload(uri)
             return
         }
 
         val sid = ++activeSessionId
-        if (onlineMode) {
-            runOnlineTranscription(sid, uri, null, lang)
-        } else {
-            runOfflineTranscription(sid, uri, lang)
+        when (mode) {
+            EngineMode.ONLINE -> runOnlineTranscription(sid, uri, null, lang)
+            EngineMode.OFFLINE -> runOfflineTranscription(sid, uri, lang, autoTimeoutMs = 0L)
+            EngineMode.AUTO -> {
+                if (!offlineReady) {
+                    runOnlineTranscription(sid, uri, null, lang, reasonNote = "AUTO · ")
+                } else {
+                    val probedSec = probeAudioDurationSec(uri)
+                    if (probedSec != null && probedSec > 10) {
+                        runOnlineTranscription(sid, uri, null, lang, reasonNote = "AUTO ${formatAudioDuration(probedSec)} · ")
+                    } else {
+                        // ≤10s (o durata non nota): prova subito in locale con paracadute automatico a 3,0s!
+                        runOfflineTranscription(sid, uri, lang, autoTimeoutMs = 3000L, autoMaxLocalSec = 10)
+                    }
+                }
+            }
         }
     }
 
@@ -663,7 +731,8 @@ class MainActivity : AppCompatActivity() {
         sessionId: Long,
         uri: Uri?,
         cachedRaw: RawAudio?,
-        lang: String
+        lang: String,
+        reasonNote: String = ""
     ) {
         isBusy = true
         isOfflineRunning = false
@@ -675,7 +744,7 @@ class MainActivity : AppCompatActivity() {
         waveformView.setMode(WaveformView.State.ACTIVE, isOnlineTurbo = true)
         wavePrimaryText.text = "⚡"
         waveSubText.text = "ZDR"
-        cardMetaText.text = "⚡ INVIO CIFRATO ONLINE TURBO…"
+        cardMetaText.text = "⚡ ${reasonNote}INVIO CIFRATO ONLINE TURBO…"
         transcriptView.setTextColor(Color.parseColor("#94A3B8"))
         transcriptView.text = "Trascrizione rapida in corso (whisper-large-v3-turbo · 0 dati salvati)…"
 
@@ -695,7 +764,7 @@ class MainActivity : AppCompatActivity() {
                 currentTranscript = res.text.ifBlank { "(Nessun parlato rilevato nell'audio)" }
                 lastRunWasOnline = true
                 lastDurationLabel = "${res.kbUploaded} KB"
-                val meta = String.format("⚡ ONLINE TURBO · %.1fs · ZDR", elapsed)
+                val meta = String.format("⚡ %sONLINE TURBO · %.1fs · ZDR", reasonNote, elapsed)
 
                 transcriptView.setTextColor(Color.parseColor("#F1F5F9"))
                 transcriptView.text = currentTranscript
@@ -714,7 +783,7 @@ class MainActivity : AppCompatActivity() {
                     cardMetaText.text = "ONLINE NON DISPONIBILE → PASSO A OFFLINE…"
                     isBusy = false
                     val nextSid = ++activeSessionId
-                    runOfflineTranscription(nextSid, uri, lang, fallbackNote = "FALLBACK ")
+                    runOfflineTranscription(nextSid, uri, lang, fallbackNote = "FALLBACK ", autoTimeoutMs = 0L)
                 } else {
                     isBusy = false
                     cardMetaText.text = "ERRORE ONLINE TURBO"
@@ -731,7 +800,9 @@ class MainActivity : AppCompatActivity() {
         sessionId: Long,
         uri: Uri,
         lang: String,
-        fallbackNote: String = ""
+        fallbackNote: String = "",
+        autoTimeoutMs: Long = 0L,
+        autoMaxLocalSec: Int = 0
     ) {
         isBusy = true
         isOfflineRunning = true
@@ -742,14 +813,19 @@ class MainActivity : AppCompatActivity() {
 
         waveformView.setMode(WaveformView.State.ACTIVE, isOnlineTurbo = false)
         wavePrimaryText.text = "0%"
-        waveSubText.text = "181 MB"
+        waveSubText.text = if (autoTimeoutMs > 0L) "AUTO ≤3s" else "181 MB"
         cardMetaText.text = "${fallbackNote}DECODIFICA AUDIO…"
         transcriptView.setTextColor(Color.parseColor("#94A3B8"))
-        transcriptView.text = "Elaborazione offline (Alta qualità 181 MB)…"
+        transcriptView.text = if (autoTimeoutMs > 0L) {
+            "Elaborazione locale veloce (se >3s passa in automatico a Online Turbo)…"
+        } else {
+            "Elaborazione offline (Alta qualità 181 MB)…"
+        }
 
         val modelPath = ModelManager.modelFile(this).absolutePath
 
         activeJob = scope.launch {
+            var watchdogJob: Job? = null
             try {
                 val totalStart = System.currentTimeMillis()
                 val rawCacheJob = async(Dispatchers.IO) {
@@ -760,6 +836,17 @@ class MainActivity : AppCompatActivity() {
                         }
                     } catch (_: Exception) {}
                 }
+
+                // Watchdog automatico da 3,0 secondi in modalità Auto!
+                if (autoTimeoutMs > 0L) {
+                    watchdogJob = launch {
+                        delay(autoTimeoutMs)
+                        if (activeSessionId == sessionId && isOfflineRunning) {
+                            switchToOnlineLive(keepMode = true, reasonNote = "AUTO >3s · ")
+                        }
+                    }
+                }
+
                 val decodeJob = async { AudioDecoder.decodeToMono16k(this@MainActivity, uri) }
                 val loadJob = async(Dispatchers.Default) { WhisperEngine.ensureLoaded(modelPath) }
 
@@ -773,9 +860,18 @@ class MainActivity : AppCompatActivity() {
                     throw IllegalStateException("Audio vuoto o formato non leggibile")
                 }
 
-                val durationSec = (samples.size / 16000.0).toInt().coerceAtLeast(1)
+                val durationSec = (samples.size / 16000.0).roundToInt().coerceAtLeast(1)
                 val durFmt = formatAudioDuration(durationSec)
                 lastDurationLabel = durFmt
+
+                // Se in modalità Auto la durata reale PCM supera i 10s (es. OGG senza durata nei metadata), passa subito Online!
+                if (autoMaxLocalSec > 0 && durationSec > autoMaxLocalSec) {
+                    watchdogJob?.cancel()
+                    samples.fill(0f)
+                    switchToOnlineLive(keepMode = true, reasonNote = "AUTO $durFmt · ")
+                    return@launch
+                }
+
                 waveSubText.text = durFmt
                 cardMetaText.text = "${fallbackNote}OFFLINE ALTA QUALITÀ · AUDIO $durFmt"
 
@@ -832,12 +928,14 @@ class MainActivity : AppCompatActivity() {
                     res.trim()
                 }
 
+                watchdogJob?.cancel()
                 if (activeSessionId != sessionId) return@launch
 
                 val elapsed = (System.currentTimeMillis() - totalStart) / 1000.0
                 currentTranscript = text.ifBlank { "(Nessun parlato rilevato nell'audio)" }
                 lastRunWasOnline = false
-                val meta = String.format("✓ %sOFFLINE 181 MB · %.1fs · %s", fallbackNote, elapsed, durFmt)
+                val prefix = if (autoTimeoutMs > 0L) "AUTO " else fallbackNote
+                val meta = String.format("✓ %sOFFLINE 181 MB · %.1fs · %s", prefix, elapsed, durFmt)
 
                 transcriptView.setTextColor(Color.parseColor("#F1F5F9"))
                 transcriptView.text = currentTranscript
@@ -851,8 +949,10 @@ class MainActivity : AppCompatActivity() {
                 refreshStudioChrome()
                 ModelManager.saveLastTranscript(this@MainActivity, currentTranscript, meta, durFmt)
             } catch (e: CancellationException) {
+                watchdogJob?.cancel()
                 throw e
             } catch (e: Exception) {
+                watchdogJob?.cancel()
                 if (activeSessionId != sessionId) return@launch
                 isBusy = false
                 isOfflineRunning = false
