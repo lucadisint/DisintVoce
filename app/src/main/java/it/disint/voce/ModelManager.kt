@@ -26,6 +26,9 @@ object ModelManager {
     private const val KEY_LAST_TEXT = "last_transcript_text"
     private const val KEY_LAST_META = "last_transcript_meta"
     private const val KEY_LAST_DURATION = "last_transcript_dur"
+    private const val KEY_ONLINE_CONSENT = "online_privacy_consent_v1"
+
+    const val PRIVACY_POLICY_URL = "https://www.disint.it/voce/privacy.html"
 
     // Modello Offline di riferimento unico: Alta qualità (Small Q5_1 ~181 MB)
     val OFFLINE_MODEL = WhisperModelSpec(
@@ -87,6 +90,15 @@ object ModelManager {
             .remove(KEY_LAST_TEXT)
             .remove(KEY_LAST_META)
             .remove(KEY_LAST_DURATION)
+            .apply()
+    }
+
+    fun hasOnlineConsent(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ONLINE_CONSENT, false)
+
+    fun setOnlineConsent(ctx: Context, granted: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_ONLINE_CONSENT, granted)
             .apply()
     }
 

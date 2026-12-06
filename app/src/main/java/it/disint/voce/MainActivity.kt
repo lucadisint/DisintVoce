@@ -19,6 +19,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -120,6 +121,21 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         headerRow.addView(brandView)
+
+        val privacyPill = TextView(this).apply {
+            text = "🔒 Privacy"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#93C5FD"))
+            background = pillBg("#162033", "#293852", 10)
+            setPadding(dp(9), dp(6), dp(9), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) }
+            setOnClickListener { showPrivacyDialog(pendingOnlineAction = null) }
+        }
+        headerRow.addView(privacyPill)
 
         langPill = TextView(this).apply {
             textSize = 12f
@@ -483,7 +499,7 @@ class MainActivity : AppCompatActivity() {
         cardMetaText.text = "IN ATTESA DI UN VOCALE"
         transcriptView.setTextColor(Color.parseColor("#94A3B8"))
         transcriptView.text =
-            "Condividi un messaggio vocale da WhatsApp verso Disint Voce, oppure tocca 📂 File qui sotto.\n\n• ✨ Auto: fino a 10s in locale (se >3s passa subito Online); da 11s in su parte diretto Online Turbo\n• 🔒 Offline: 100% sul telefono (181 MB)\n• ⚡ Online: sempre Online Turbo (~1s · 0 dati salvati)"
+            "Condividi un messaggio vocale da WhatsApp verso Disint Voce, oppure tocca 📂 File qui sotto.\n\n• ✨ Auto: fino a 10s sul telefono; da 11s (o >3s) usa Online Turbo (ZDR)\n• 🔒 Offline: 100% sullo smartphone (181 MB · zero invii di rete)\n• ⚡ Online: HTTPS cifrato → disint.it → GroqCloud (Global ZDR · 0 dati salvati)\n\nTocca 🔒 Privacy in alto per informativa completa GDPR e scelta consenso."
         wavePrimaryText.text = "READY"
         waveSubText.text = when (mode) {
             EngineMode.AUTO -> "AUTO ≤10s"
@@ -734,6 +750,20 @@ class MainActivity : AppCompatActivity() {
         lang: String,
         reasonNote: String = ""
     ) {
+        if (!ModelManager.hasOnlineConsent(this)) {
+            isBusy = false
+            isOfflineRunning = false
+            liveSwitchBtn.visibility = View.GONE
+            refreshStudioChrome()
+            showPrivacyDialog(
+                pendingOnlineAction = {
+                    val nextSid = ++activeSessionId
+                    runOnlineTranscription(nextSid, uri, cachedRaw, lang, reasonNote)
+                },
+                fallbackOfflineUri = uri
+            )
+            return
+        }
         isBusy = true
         isOfflineRunning = false
         currentTranscript = ""
@@ -1017,6 +1047,77 @@ class MainActivity : AppCompatActivity() {
         showIdlePlaceholder()
         refreshStudioChrome()
         Toast.makeText(this, "Trascrizione eliminata", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun openPrivacyPolicyWeb() {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ModelManager.PRIVACY_POLICY_URL)))
+        } catch (_: Exception) {
+            Toast.makeText(this, ModelManager.PRIVACY_POLICY_URL, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun showPrivacyDialog(
+        pendingOnlineAction: (() -> Unit)?,
+        fallbackOfflineUri: Uri? = null
+    ) {
+        val consented = ModelManager.hasOnlineConsent(this)
+        val statusLine = if (consented) {
+            "Stato attuale: ✅ Online Turbo consentito (puoi revocarlo in qualsiasi momento passando a Solo Offline)."
+        } else {
+            "Stato attuale: 🔒 Nessun audio inviato online finché non dai il consenso."
+        }
+        val msg = buildString {
+            append("Disint Voce supporta due modalità di trascrizione:\n\n")
+            append("🔒 OFFLINE (100% sullo smartphone)\n")
+            append("L'audio viene elaborato interamente sul tuo telefono (modello Whisper 181 MB). Nessun dato lascia mai il dispositivo: usa questa modalità per messaggi strettamente riservati.\n\n")
+            append("⚡ ONLINE TURBO / ✨ AUTO\n")
+            append("Solo con il tuo consenso esplicito, l'audio viene inviato via HTTPS/TLS cifrato (con verifica certificati) tramite il proxy www.disint.it (zero salvataggi, cancellazione immediata) a GroqCloud (Groq Inc., USA) con Global Zero Data Retention (ZDR): nessuna conservazione dei file audio/testi e nessun uso per addestramento AI.\n")
+            append("Nota trasparente: non è crittografia end-to-end tra utenti perché il servizio AI deve leggere l'audio per trascriverlo.\n\n")
+            append(statusLine)
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("🔒 Privacy & Elaborazione Dati (GDPR)")
+            .setMessage(msg)
+            .setNeutralButton("📄 Privacy Policy") { _, _ -> openPrivacyPolicyWeb() }
+
+        if (pendingOnlineAction != null) {
+            cardMetaText.text = "CONSENSO RICHIESTO PER ONLINE TURBO"
+            builder.setCancelable(true)
+            builder.setPositiveButton("⚡ Consenti Online (ZDR)") { _, _ ->
+                ModelManager.setOnlineConsent(this, true)
+                Toast.makeText(this, "Consenso Online Turbo salvato", Toast.LENGTH_SHORT).show()
+                pendingOnlineAction()
+            }
+            builder.setNegativeButton("🔒 Solo Offline") { _, _ ->
+                ModelManager.setOnlineConsent(this, false)
+                ModelManager.setEngineMode(this, EngineMode.OFFLINE)
+                refreshStudioChrome()
+                if (fallbackOfflineUri != null) {
+                    handleAudioUri(fallbackOfflineUri)
+                } else {
+                    Toast.makeText(this, "Modalità Solo Offline attiva (100% locale)", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else {
+            if (consented) {
+                builder.setNegativeButton("🔒 Revoca Online (Solo Offline)") { _, _ ->
+                    ModelManager.setOnlineConsent(this, false)
+                    ModelManager.setEngineMode(this, EngineMode.OFFLINE)
+                    refreshStudioChrome()
+                    Toast.makeText(this, "Consenso Online revocato · Solo Offline attivo", Toast.LENGTH_SHORT).show()
+                }
+                builder.setPositiveButton("Chiudi", null)
+            } else {
+                builder.setPositiveButton("⚡ Consenti Online (ZDR)") { _, _ ->
+                    ModelManager.setOnlineConsent(this, true)
+                    Toast.makeText(this, "Consenso Online Turbo attivato", Toast.LENGTH_SHORT).show()
+                }
+                builder.setNegativeButton("Resta Offline", null)
+            }
+        }
+        builder.show()
     }
 
     private fun pillBg(bgHex: String, strokeHex: String, radiusDp: Int, strokeDp: Int = 1): GradientDrawable {
