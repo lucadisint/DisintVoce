@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Usato SOLO una volta per scaricare il modello Whisper offline sul telefono -->
+    <!-- Usato per scaricare il modello offline e per Online Turbo / Riassunto (solo con consenso) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Usato SOLO quando l'utente tocca il pulsante microfono in-app -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <application
         android:allowBackup="false"

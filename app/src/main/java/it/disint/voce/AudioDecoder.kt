@@ -7,17 +7,21 @@ import android.media.MediaFormat
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.floor
 
 object AudioDecoder {
     private const val TARGET_SAMPLE_RATE = 16000
+    // Limite di sicurezza: max 30 minuti a 16 kHz mono (~28.8M float = ~115 MB)
+    private const val MAX_OUTPUT_SAMPLES = TARGET_SAMPLE_RATE * 60 * 30
 
     /**
-     * Decodifica qualsiasi audio supportato da Android (inclusi .opus / .ogg di WhatsApp,
-     * .m4a, .mp3, .aac, .wav) direttamente in PCM 16kHz mono float [-1.0, 1.0] in RAM.
-     * Non scrive nessun file permanente su disco.
+     * Decodifica qualsiasi audio supportato da Android (.opus/.ogg di WhatsApp, .m4a, .mp3, .aac, .wav)
+     * in streaming direttamente in PCM 16kHz mono float [-1.0, 1.0] in RAM.
+     * - Downmix mono + decimazione anti-aliasing (box-average per srcRate > 16kHz, es. 48kHz -> 16kHz)
+     *   in streaming, evitando di allocare copie multiple del PCM grezzo in RAM.
+     * - Non scrive nessun file permanente su disco.
      */
     suspend fun decodeToMono16k(ctx: Context, uri: Uri): FloatArray = withContext(Dispatchers.IO) {
         val extractor = MediaExtractor()
@@ -44,13 +48,34 @@ object AudioDecoder {
             extractor.selectTrack(audioTrackIndex)
             val mime = format.getString(MediaFormat.KEY_MIME)!!
             var sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            var channelCount = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            var channelCount = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
 
             val codec = MediaCodec.createDecoderByType(mime)
             codec.configure(format, null, null, 0)
             codec.start()
 
-            val pcmOut = ByteArrayOutputStream(256 * 1024)
+            // Buffer float espandibile direttamente a 16kHz mono
+            var outBufArr = FloatArray(TARGET_SAMPLE_RATE * 16)
+            var outLen = 0
+
+            fun appendOut(v: Float) {
+                if (outLen >= MAX_OUTPUT_SAMPLES) return
+                if (outLen == outBufArr.size) {
+                    val nextCap = (outBufArr.size * 2).coerceAtMost(MAX_OUTPUT_SAMPLES)
+                    outBufArr = outBufArr.copyOf(nextCap)
+                }
+                outBufArr[outLen++] = v
+            }
+
+            // Stato resampler streaming:
+            // - se srcRate > 16kHz: accumulatore anti-aliasing (media di tutti i campioni nella finestra ratio)
+            // - se srcRate < 16kHz: interpolazione lineare tra prevSample e sample corrente
+            var accSum = 0.0
+            var accWeight = 0.0
+            var fracPos = 0.0
+            var prevSample = 0f
+            var hasPrev = false
+
             val bufferInfo = MediaCodec.BufferInfo()
             var scratch = ByteArray(16 * 1024)
             var inputDone = false
@@ -84,7 +109,55 @@ object AudioDecoder {
                                     scratch = ByteArray(bufferInfo.size)
                                 }
                                 outBuf.get(scratch, 0, bufferInfo.size)
-                                pcmOut.write(scratch, 0, bufferInfo.size)
+
+                                val totalShorts = bufferInfo.size / 2
+                                val shortBuf = ByteBuffer.wrap(scratch, 0, totalShorts * 2)
+                                    .order(ByteOrder.LITTLE_ENDIAN)
+                                    .asShortBuffer()
+                                val frames = totalShorts / channelCount
+
+                                if (sampleRate == TARGET_SAMPLE_RATE) {
+                                    for (i in 0 until frames) {
+                                        val s = readMonoFrame(shortBuf, i, channelCount)
+                                        appendOut(s)
+                                    }
+                                } else if (sampleRate > TARGET_SAMPLE_RATE) {
+                                    // Box-average anti-aliasing streaming (es. 48kHz -> 16kHz = media 3 campioni)
+                                    val ratio = sampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
+                                    for (i in 0 until frames) {
+                                        val s = readMonoFrame(shortBuf, i, channelCount).toDouble()
+                                        val rem = ratio - accWeight
+                                        if (rem > 1.0) {
+                                            accSum += s
+                                            accWeight += 1.0
+                                        } else {
+                                            accSum += s * rem
+                                            appendOut((accSum / ratio).toFloat())
+                                            val carry = 1.0 - rem
+                                            accSum = s * carry
+                                            accWeight = carry
+                                        }
+                                    }
+                                } else {
+                                    // Upsampling lineare (es. 8kHz -> 16kHz)
+                                    val step = sampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
+                                    for (i in 0 until frames) {
+                                        val cur = readMonoFrame(shortBuf, i, channelCount)
+                                        if (!hasPrev) {
+                                            prevSample = cur
+                                            hasPrev = true
+                                            appendOut(cur)
+                                        } else {
+                                            while (fracPos < 1.0) {
+                                                val interp = prevSample * (1.0 - fracPos) + cur * fracPos
+                                                appendOut(interp.toFloat())
+                                                fracPos += step
+                                            }
+                                            fracPos -= floor(fracPos)
+                                            prevSample = cur
+                                        }
+                                    }
+                                }
                             }
                             codec.releaseOutputBuffer(outIdx, false)
                             if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -97,64 +170,33 @@ object AudioDecoder {
                                 sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                             }
                             if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                                channelCount = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                                channelCount = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
                             }
                         }
                     }
                 }
             } finally {
+                scratch.fill(0)
                 try { codec.stop() } catch (_: Exception) {}
                 try { codec.release() } catch (_: Exception) {}
             }
 
-            val rawBytes = pcmOut.toByteArray()
-            val totalShorts = rawBytes.size / 2
-            val shortBuf = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-            val frameCount = totalShorts / channelCount.coerceAtLeast(1)
-            val mono = FloatArray(frameCount)
-
-            if (channelCount <= 1) {
-                for (i in 0 until frameCount) {
-                    mono[i] = shortBuf.get(i) / 32768.0f
-                }
-            } else {
-                for (i in 0 until frameCount) {
-                    var sum = 0f
-                    val base = i * channelCount
-                    for (ch in 0 until channelCount) {
-                        sum += shortBuf.get(base + ch) / 32768.0f
-                    }
-                    mono[i] = sum / channelCount
-                }
-            }
-
-            // Azzera il buffer grezzo in RAM
-            rawBytes.fill(0)
-
-            if (sampleRate == TARGET_SAMPLE_RATE) {
-                mono
-            } else {
-                resampleLinear(mono, sampleRate, TARGET_SAMPLE_RATE)
-            }
+            if (outLen == outBufArr.size) outBufArr else outBufArr.copyOf(outLen)
         } finally {
             try { extractor.release() } catch (_: Exception) {}
             try { pfd.close() } catch (_: Exception) {}
         }
     }
 
-    private fun resampleLinear(input: FloatArray, srcRate: Int, dstRate: Int): FloatArray {
-        if (input.isEmpty() || srcRate <= 0) return FloatArray(0)
-        val ratio = srcRate.toDouble() / dstRate.toDouble()
-        val outLen = (input.size / ratio).toInt().coerceAtLeast(1)
-        val out = FloatArray(outLen)
-        val lastIdx = input.size - 1
-        for (i in 0 until outLen) {
-            val pos = i * ratio
-            val idx = pos.toInt().coerceIn(0, lastIdx)
-            val next = (idx + 1).coerceAtMost(lastIdx)
-            val frac = (pos - idx).toFloat()
-            out[i] = input[idx] * (1f - frac) + input[next] * frac
+    private fun readMonoFrame(shortBuf: java.nio.ShortBuffer, frameIdx: Int, channels: Int): Float {
+        if (channels <= 1) {
+            return shortBuf.get(frameIdx) / 32768.0f
         }
-        return out
+        var sum = 0f
+        val base = frameIdx * channels
+        for (ch in 0 until channels) {
+            sum += shortBuf.get(base + ch) / 32768.0f
+        }
+        return sum / channels
     }
 }
