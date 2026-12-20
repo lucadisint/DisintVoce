@@ -32,7 +32,7 @@ data class OnlineResult(
 object OnlineTranscriber {
     private const val ENDPOINT = "https://www.disint.it/voce/api.php"
     private const val APP_TOKEN = "DisintVoce-v13-k9p2m7"
-    private const val USER_AGENT = "DisintVoce/1.7 (Android)"
+    private const val USER_AGENT = "DisintVoce/1.8 (Android)"
     private const val MAX_BYTES = 20 * 1024 * 1024
 
     suspend fun readRawAudio(ctx: Context, uri: Uri): RawAudio = withContext(Dispatchers.IO) {

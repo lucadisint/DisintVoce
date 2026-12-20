@@ -9,7 +9,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
 import kotlin.math.floor
+import kotlin.math.sqrt
+import kotlin.math.tanh
 
 object AudioDecoder {
     private const val TARGET_SAMPLE_RATE = 16000
@@ -20,7 +23,8 @@ object AudioDecoder {
      * Decodifica qualsiasi audio supportato da Android (.opus/.ogg di WhatsApp, .m4a, .mp3, .aac, .wav)
      * in streaming direttamente in PCM 16kHz mono float [-1.0, 1.0] in RAM.
      * - Downmix mono + decimazione anti-aliasing (box-average per srcRate > 16kHz, es. 48kHz -> 16kHz)
-     *   in streaming, evitando di allocare copie multiple del PCM grezzo in RAM.
+     * - Filtro passa-alto ~80 Hz (taglia vento, rimbombi e colpi sul microfono)
+     * - Normalizzazione RMS vocale con soft-limiter (migliora molto le voci basse o lontane)
      * - Non scrive nessun file permanente su disco.
      */
     suspend fun decodeToMono16k(ctx: Context, uri: Uri): FloatArray = withContext(Dispatchers.IO) {
@@ -54,7 +58,6 @@ object AudioDecoder {
             codec.configure(format, null, null, 0)
             codec.start()
 
-            // Buffer float espandibile direttamente a 16kHz mono
             var outBufArr = FloatArray(TARGET_SAMPLE_RATE * 16)
             var outLen = 0
 
@@ -67,9 +70,6 @@ object AudioDecoder {
                 outBufArr[outLen++] = v
             }
 
-            // Stato resampler streaming:
-            // - se srcRate > 16kHz: accumulatore anti-aliasing (media di tutti i campioni nella finestra ratio)
-            // - se srcRate < 16kHz: interpolazione lineare tra prevSample e sample corrente
             var accSum = 0.0
             var accWeight = 0.0
             var fracPos = 0.0
@@ -118,11 +118,9 @@ object AudioDecoder {
 
                                 if (sampleRate == TARGET_SAMPLE_RATE) {
                                     for (i in 0 until frames) {
-                                        val s = readMonoFrame(shortBuf, i, channelCount)
-                                        appendOut(s)
+                                        appendOut(readMonoFrame(shortBuf, i, channelCount))
                                     }
                                 } else if (sampleRate > TARGET_SAMPLE_RATE) {
-                                    // Box-average anti-aliasing streaming (es. 48kHz -> 16kHz = media 3 campioni)
                                     val ratio = sampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
                                     for (i in 0 until frames) {
                                         val s = readMonoFrame(shortBuf, i, channelCount).toDouble()
@@ -139,7 +137,6 @@ object AudioDecoder {
                                         }
                                     }
                                 } else {
-                                    // Upsampling lineare (es. 8kHz -> 16kHz)
                                     val step = sampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
                                     for (i in 0 until frames) {
                                         val cur = readMonoFrame(shortBuf, i, channelCount)
@@ -181,10 +178,56 @@ object AudioDecoder {
                 try { codec.release() } catch (_: Exception) {}
             }
 
-            if (outLen == outBufArr.size) outBufArr else outBufArr.copyOf(outLen)
+            val mono = if (outLen == outBufArr.size) outBufArr else outBufArr.copyOf(outLen)
+            enhanceSpeechInPlace(mono)
+            mono
         } finally {
             try { extractor.release() } catch (_: Exception) {}
             try { pfd.close() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Pulizia vocale leggera per Whisper:
+     * 1) High-pass 1° ordine ~80 Hz (rimuove rimbombo, vento, DC offset)
+     * 2) Normalizzazione RMS sui campioni parlati (alza le voci basse/lontane fino a 5x con soft-limiter)
+     */
+    private fun enhanceSpeechInPlace(samples: FloatArray) {
+        if (samples.size < 64) return
+
+        // 1. High-pass ~80 Hz a 16 kHz: a = 1 / (1 + 2*pi*80/16000) ≈ 0.9695
+        val alpha = 0.9695f
+        var prevX = samples[0]
+        var prevY = 0f
+        samples[0] = 0f
+        var activeSqSum = 0.0
+        var activeCnt = 0
+        var peak = 0f
+
+        for (i in 1 until samples.size) {
+            val x = samples[i]
+            val y = alpha * (prevY + x - prevX)
+            prevX = x
+            prevY = y
+            samples[i] = y
+            val a = abs(y)
+            if (a > peak) peak = a
+            if (a > 0.008f) {
+                activeSqSum += (y * y).toDouble()
+                activeCnt++
+            }
+        }
+
+        if (peak < 1e-4f || activeCnt < 32) return
+        val activeRms = sqrt(activeSqSum / activeCnt).toFloat()
+        val targetRms = 0.14f
+        if (activeRms >= targetRms * 0.85f) return
+
+        val gain = (targetRms / activeRms).coerceIn(1.0f, 5.0f)
+        for (i in samples.indices) {
+            val v = samples[i] * gain
+            // Soft-limiter morbido sopra 0.85 per non clippare mai le consonanti forti
+            samples[i] = if (abs(v) <= 0.85f) v else (0.85f + 0.14f * tanh(((abs(v) - 0.85f) / 0.35f).toDouble()).toFloat()) * (if (v >= 0f) 1f else -1f)
         }
     }
 

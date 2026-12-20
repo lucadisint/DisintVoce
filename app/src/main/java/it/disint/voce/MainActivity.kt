@@ -1117,7 +1117,11 @@ class MainActivity : AppCompatActivity() {
                 preparePlaybackFile(lastRawAudio, uri)
                 val durMs = probePlaybackFileDurationMs() ?: (durationSec * 1000L)
                 lastAudioDurationMs = durMs
-                karaokeWords = KaraokeTimeline.fromSegments(currentTranscript, offlineRes.segments, durMs)
+                karaokeWords = if (offlineRes.words.isNotEmpty()) {
+                    KaraokeTimeline.fromWords(currentTranscript, offlineRes.words, durMs)
+                } else {
+                    KaraokeTimeline.fromSegments(currentTranscript, offlineRes.segments, durMs)
+                }
                 lastHighlightedWordIdx = -1
 
                 transcriptView.setTextColor(Color.parseColor("#F1F5F9"))
@@ -1497,14 +1501,16 @@ class MainActivity : AppCompatActivity() {
         val words = karaokeWords
         if (words.isEmpty()) return
 
+        // Compensa ~80ms di latenza del buffer audio Android così l'evidenziazione cade sulla voce reale
+        val syncPosMs = (posMs + 80L).coerceAtMost(durMs)
         var activeIdx = -1
         for (i in words.indices) {
             val w = words[i]
-            if (posMs >= w.startMs && posMs <= w.endMs) {
+            if (syncPosMs >= w.startMs && syncPosMs <= w.endMs) {
                 activeIdx = i
                 break
             }
-            if (posMs > w.endMs) {
+            if (syncPosMs > w.endMs) {
                 activeIdx = i
             } else {
                 break

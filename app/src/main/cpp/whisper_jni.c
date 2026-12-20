@@ -76,6 +76,45 @@ static void new_segment_cb(struct whisper_context *ctx, struct whisper_state *st
     }
 }
 
+static bool sb_ensure(char **buf, size_t *cap, size_t need) {
+    if (need <= *cap) return true;
+    size_t nextCap = (*cap == 0) ? 4096 : (*cap * 2);
+    while (nextCap < need) nextCap *= 2;
+    char *p = (char *) realloc(*buf, nextCap);
+    if (!p) return false;
+    *buf = p;
+    *cap = nextCap;
+    return true;
+}
+
+static void sb_append_sanitized(char **buf, size_t *len, size_t *cap, const char *s) {
+    if (!s) return;
+    size_t slen = strlen(s);
+    if (!sb_ensure(buf, cap, *len + slen + 2)) return;
+    for (size_t i = 0; i < slen; i++) {
+        char ch = s[i];
+        if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+        (*buf)[(*len)++] = ch;
+    }
+    (*buf)[*len] = '\0';
+}
+
+static void sb_append_fmt(char **buf, size_t *len, size_t *cap, const char *prefix, int64_t t0, int64_t t1) {
+    char tmp[64];
+    int n = snprintf(tmp, sizeof(tmp), "%s\t%lld\t%lld\t", prefix, (long long) t0, (long long) t1);
+    if (n <= 0) return;
+    if (!sb_ensure(buf, cap, *len + (size_t) n + 2)) return;
+    memcpy(*buf + *len, tmp, (size_t) n);
+    *len += (size_t) n;
+    (*buf)[*len] = '\0';
+}
+
+static void sb_append_char(char **buf, size_t *len, size_t *cap, char ch) {
+    if (!sb_ensure(buf, cap, *len + 2)) return;
+    (*buf)[(*len)++] = ch;
+    (*buf)[*len] = '\0';
+}
+
 JNIEXPORT void JNICALL
 Java_it_disint_voce_WhisperNative_requestAbort(JNIEnv *env, jobject thiz) {
     (void) env;
@@ -148,6 +187,7 @@ Java_it_disint_voce_WhisperNative_transcribeTimedUtf8(
     }
 
     double audioSec = (double) nSamples / 16000.0;
+    bool isItalian = (!lang || lang[0] == '\0' || strcmp(lang, "it") == 0);
 
     struct whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     params.print_realtime = false;
@@ -158,13 +198,20 @@ Java_it_disint_voce_WhisperNative_transcribeTimedUtf8(
     params.language = (lang && strlen(lang) > 0) ? lang : "it";
     params.n_threads = numThreads > 0 ? numThreads : 4;
     params.offset_ms = 0;
-    params.no_context = true;
+    // Qualità migliorata per voci difficili: contesto attivo + fallback temperatura + best_of=2 + prompt italiano
+    params.no_context = false;
     params.no_timestamps = false;
+    params.token_timestamps = true;
     params.single_segment = false;
-    params.greedy.best_of = 1;
+    params.greedy.best_of = 2;
     params.temperature = 0.0f;
-    params.temperature_inc = 0.0f;
+    params.temperature_inc = 0.2f;
+    params.entropy_thold = 2.4f;
+    params.logprob_thold = -1.0f;
     params.suppress_blank = true;
+    if (isItalian) {
+        params.initial_prompt = "Trascrizione fedele in italiano di un messaggio vocale WhatsApp con punteggiatura corretta.";
+    }
     params.abort_callback = abort_cb;
     params.abort_callback_user_data = &bridge;
 
@@ -182,7 +229,7 @@ Java_it_disint_voce_WhisperNative_transcribeTimedUtf8(
         params.audio_ctx = 0;
     }
 
-    LOGI("Transcribe start (sess=%d): %.2fs (%d samples), threads=%d, audio_ctx=%d",
+    LOGI("Transcribe start (sess=%d): %.2fs (%d samples), threads=%d, audio_ctx=%d, token_ts=1",
          mySession, audioSec, (int) nSamples, params.n_threads, params.audio_ctx);
 
     if (callbackObj != NULL) {
@@ -205,42 +252,78 @@ Java_it_disint_voce_WhisperNative_transcribeTimedUtf8(
         return (*env)->NewByteArray(env, 0);
     }
 
-    // Serializza ogni segmento come "startMs\tendMs\ttext\n" in UTF-8 puro
+    // Serializza segmenti ("S\tstartMs\tendMs\ttext\n") + parole reali dai token ("W\tstartMs\tendMs\tword\n")
+    char *out = NULL;
+    size_t outLen = 0;
+    size_t outCap = 0;
+
     int nSegments = whisper_full_n_segments(ctx);
-    size_t totalLen = 1;
-    for (int i = 0; i < nSegments; i++) {
-        const char *seg = whisper_full_get_segment_text(ctx, i);
-        if (seg) totalLen += strlen(seg) + 48;
-    }
+    whisper_token eot = whisper_token_eot(ctx);
 
-    char *out = (char *) calloc(totalLen, 1);
-    if (!out) {
-        return (*env)->NewByteArray(env, 0);
-    }
-
-    size_t pos = 0;
     for (int i = 0; i < nSegments; i++) {
         const char *seg = whisper_full_get_segment_text(ctx, i);
         if (!seg || seg[0] == '\0') continue;
-        int64_t t0Ms = (int64_t) whisper_full_get_segment_t0(ctx, i) * 10LL;
-        int64_t t1Ms = (int64_t) whisper_full_get_segment_t1(ctx, i) * 10LL;
-        int written = snprintf(out + pos, totalLen - pos, "%lld\t%lld\t",
-                               (long long) t0Ms, (long long) t1Ms);
-        if (written > 0 && pos + (size_t) written < totalLen) {
-            pos += (size_t) written;
+        int64_t segT0 = (int64_t) whisper_full_get_segment_t0(ctx, i) * 10LL;
+        int64_t segT1 = (int64_t) whisper_full_get_segment_t1(ctx, i) * 10LL;
+        sb_append_fmt(&out, &outLen, &outCap, "S", segT0, segT1);
+        sb_append_sanitized(&out, &outLen, &outCap, seg);
+        sb_append_char(&out, &outLen, &outCap, '\n');
+
+        // Ricostruisce le parole reali dai token con timestamp individuali (t0/t1)
+        int nTok = whisper_full_n_tokens(ctx, i);
+        char wordBuf[256];
+        size_t wordLen = 0;
+        int64_t wStart = segT0;
+        int64_t wEnd = segT0;
+
+        for (int j = 0; j < nTok; j++) {
+            whisper_token_data td = whisper_full_get_token_data(ctx, i, j);
+            if (td.id >= eot) continue;
+            const char *tText = whisper_full_get_token_text(ctx, i, j);
+            if (!tText || tText[0] == '\0') continue;
+            if (tText[0] == '[' || (tText[0] == '<' && tText[1] == '|')) continue;
+
+            int64_t t0 = (int64_t) td.t0 * 10LL;
+            int64_t t1 = (int64_t) td.t1 * 10LL;
+            if (t0 < segT0) t0 = segT0;
+            if (t1 < t0) t1 = t0;
+
+            bool startsNewWord = (tText[0] == ' ' || tText[0] == '\n' || tText[0] == '\t');
+            const char *cleanPtr = tText;
+            while (*cleanPtr == ' ' || *cleanPtr == '\n' || *cleanPtr == '\t') cleanPtr++;
+            if (*cleanPtr == '\0') continue;
+
+            if (startsNewWord && wordLen > 0) {
+                wordBuf[wordLen] = '\0';
+                sb_append_fmt(&out, &outLen, &outCap, "W", wStart, wEnd > wStart ? wEnd : wStart + 40);
+                sb_append_sanitized(&out, &outLen, &outCap, wordBuf);
+                sb_append_char(&out, &outLen, &outCap, '\n');
+                wordLen = 0;
+            }
+
+            if (wordLen == 0) {
+                wStart = t0;
+            }
+            wEnd = t1 > wEnd ? t1 : wEnd;
+
+            size_t addLen = strlen(cleanPtr);
+            if (wordLen + addLen < sizeof(wordBuf) - 1) {
+                memcpy(wordBuf + wordLen, cleanPtr, addLen);
+                wordLen += addLen;
+            }
         }
-        for (const char *p = seg; *p && pos + 2 < totalLen; p++) {
-            char ch = (*p == '\n' || *p == '\r' || *p == '\t') ? ' ' : *p;
-            out[pos++] = ch;
-        }
-        if (pos + 1 < totalLen) {
-            out[pos++] = '\n';
+        if (wordLen > 0) {
+            wordBuf[wordLen] = '\0';
+            sb_append_fmt(&out, &outLen, &outCap, "W", wStart, wEnd > wStart ? wEnd : segT1);
+            sb_append_sanitized(&out, &outLen, &outCap, wordBuf);
+            sb_append_char(&out, &outLen, &outCap, '\n');
         }
     }
-    out[pos] = '\0';
 
-    jbyteArray result = make_utf8_bytes(env, out);
-    memset(out, 0, totalLen);
-    free(out);
+    jbyteArray result = make_utf8_bytes(env, out ? out : "");
+    if (out) {
+        memset(out, 0, outLen);
+        free(out);
+    }
     return result;
 }
