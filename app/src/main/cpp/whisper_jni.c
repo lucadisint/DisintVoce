@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "whisper.h"
+#include "word_timing.h"
 
 #define TAG "DisintVoceJNI"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -22,6 +23,7 @@ typedef struct {
     jmethodID onProgressMid;
     jmethodID onSegmentBytesMid;
     int sessionId;
+    int emittedSegments;
 } CallbackBridge;
 
 static bool is_session_aborted(int sessionId) {
@@ -44,11 +46,12 @@ static jbyteArray make_utf8_bytes(JNIEnv *env, const char *str) {
     return arr;
 }
 
+static void new_segment_cb(struct whisper_context *ctx, struct whisper_state *state, int n_new, void *user_data);
+
 static void progress_cb(struct whisper_context *ctx, struct whisper_state *state, int progress, void *user_data) {
-    (void) ctx;
-    (void) state;
     CallbackBridge *b = (CallbackBridge *) user_data;
     if (!b || is_session_aborted(b->sessionId)) return;
+    new_segment_cb(ctx, state, 0, user_data);
     if (b->callbackObj && b->onProgressMid) {
         (*b->env)->CallVoidMethod(b->env, b->callbackObj, b->onProgressMid, (jint) progress);
     }
@@ -60,10 +63,10 @@ static void new_segment_cb(struct whisper_context *ctx, struct whisper_state *st
     if (!b || is_session_aborted(b->sessionId) || !b->callbackObj || !b->onSegmentBytesMid) return;
 
     int n_segments = whisper_full_n_segments(ctx);
-    int start = n_segments - n_new;
-    if (start < 0) start = 0;
-
-    for (int i = start; i < n_segments; i++) {
+    // Con DTW attivo n_new non e' affidabile: si tiene il conto dei segmenti gia' mostrati
+    (void) n_new;
+    while (b->emittedSegments < n_segments) {
+        int i = b->emittedSegments++;
         if (is_session_aborted(b->sessionId)) return;
         const char *seg = whisper_full_get_segment_text(ctx, i);
         if (seg && seg[0] != '\0') {
@@ -74,45 +77,6 @@ static void new_segment_cb(struct whisper_context *ctx, struct whisper_state *st
             }
         }
     }
-}
-
-static bool sb_ensure(char **buf, size_t *cap, size_t need) {
-    if (need <= *cap) return true;
-    size_t nextCap = (*cap == 0) ? 4096 : (*cap * 2);
-    while (nextCap < need) nextCap *= 2;
-    char *p = (char *) realloc(*buf, nextCap);
-    if (!p) return false;
-    *buf = p;
-    *cap = nextCap;
-    return true;
-}
-
-static void sb_append_sanitized(char **buf, size_t *len, size_t *cap, const char *s) {
-    if (!s) return;
-    size_t slen = strlen(s);
-    if (!sb_ensure(buf, cap, *len + slen + 2)) return;
-    for (size_t i = 0; i < slen; i++) {
-        char ch = s[i];
-        if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
-        (*buf)[(*len)++] = ch;
-    }
-    (*buf)[*len] = '\0';
-}
-
-static void sb_append_fmt(char **buf, size_t *len, size_t *cap, const char *prefix, int64_t t0, int64_t t1) {
-    char tmp[64];
-    int n = snprintf(tmp, sizeof(tmp), "%s\t%lld\t%lld\t", prefix, (long long) t0, (long long) t1);
-    if (n <= 0) return;
-    if (!sb_ensure(buf, cap, *len + (size_t) n + 2)) return;
-    memcpy(*buf + *len, tmp, (size_t) n);
-    *len += (size_t) n;
-    (*buf)[*len] = '\0';
-}
-
-static void sb_append_char(char **buf, size_t *len, size_t *cap, char ch) {
-    if (!sb_ensure(buf, cap, *len + 2)) return;
-    (*buf)[(*len)++] = ch;
-    (*buf)[*len] = '\0';
 }
 
 JNIEXPORT void JNICALL
@@ -134,7 +98,10 @@ Java_it_disint_voce_WhisperNative_initContext(JNIEnv *env, jobject thiz, jstring
 
     struct whisper_context_params cparams = whisper_context_default_params();
     cparams.use_gpu = false;
-    cparams.flash_attn = true;
+    // DTW: tempi reali delle parole per il Karaoke. Non e' compatibile con flash_attn.
+    cparams.flash_attn = false;
+    cparams.dtw_token_timestamps = true;
+    cparams.dtw_aheads_preset = WHISPER_AHEADS_SMALL;
     struct whisper_context *ctx = whisper_init_from_file_with_params(path, cparams);
     (*env)->ReleaseStringUTFChars(env, modelPath, path);
 
@@ -142,7 +109,7 @@ Java_it_disint_voce_WhisperNative_initContext(JNIEnv *env, jobject thiz, jstring
         LOGE("whisper_init_from_file_with_params failed");
         return 0;
     }
-    LOGI("Whisper context initialized (ARM64 -O3 FP16+dotprod+flash_attn)");
+    LOGI("Whisper context initialized (ARM64 -O3 FP16+dotprod, DTW)");
     return (jlong) (intptr_t) ctx;
 }
 
@@ -178,7 +145,7 @@ Java_it_disint_voce_WhisperNative_transcribeTimedUtf8(
     jfloat *samples = (*env)->GetFloatArrayElements(env, audioData, NULL);
     jsize nSamples = (*env)->GetArrayLength(env, audioData);
 
-    CallbackBridge bridge = { env, callbackObj, NULL, NULL, mySession };
+    CallbackBridge bridge = { env, callbackObj, NULL, NULL, mySession, 0 };
     if (callbackObj != NULL) {
         jclass cls = (*env)->GetObjectClass(env, callbackObj);
         bridge.onProgressMid = (*env)->GetMethodID(env, cls, "onProgress", "(I)V");
@@ -241,7 +208,6 @@ Java_it_disint_voce_WhisperNative_transcribeTimedUtf8(
 
     int rc = whisper_full(ctx, params, samples, (int) nSamples);
 
-    (*env)->ReleaseFloatArrayElements(env, audioData, samples, JNI_ABORT);
     if (langStr && lang) {
         (*env)->ReleaseStringUTFChars(env, langStr, lang);
     }
@@ -249,80 +215,16 @@ Java_it_disint_voce_WhisperNative_transcribeTimedUtf8(
     if (rc != 0 || is_session_aborted(mySession)) {
         LOGI("whisper_full stopped (sess=%d, rc=%d, aborted=%d)",
              mySession, rc, is_session_aborted(mySession) ? 1 : 0);
+        (*env)->ReleaseFloatArrayElements(env, audioData, samples, JNI_ABORT);
         return (*env)->NewByteArray(env, 0);
     }
 
-    // Serializza segmenti ("S\tstartMs\tendMs\ttext\n") + parole reali dai token ("W\tstartMs\tendMs\tword\n")
-    char *out = NULL;
-    size_t outLen = 0;
-    size_t outCap = 0;
-
-    int nSegments = whisper_full_n_segments(ctx);
-    whisper_token eot = whisper_token_eot(ctx);
-
-    for (int i = 0; i < nSegments; i++) {
-        const char *seg = whisper_full_get_segment_text(ctx, i);
-        if (!seg || seg[0] == '\0') continue;
-        int64_t segT0 = (int64_t) whisper_full_get_segment_t0(ctx, i) * 10LL;
-        int64_t segT1 = (int64_t) whisper_full_get_segment_t1(ctx, i) * 10LL;
-        sb_append_fmt(&out, &outLen, &outCap, "S", segT0, segT1);
-        sb_append_sanitized(&out, &outLen, &outCap, seg);
-        sb_append_char(&out, &outLen, &outCap, '\n');
-
-        // Ricostruisce le parole reali dai token con timestamp individuali (t0/t1)
-        int nTok = whisper_full_n_tokens(ctx, i);
-        char wordBuf[256];
-        size_t wordLen = 0;
-        int64_t wStart = segT0;
-        int64_t wEnd = segT0;
-
-        for (int j = 0; j < nTok; j++) {
-            whisper_token_data td = whisper_full_get_token_data(ctx, i, j);
-            if (td.id >= eot) continue;
-            const char *tText = whisper_full_get_token_text(ctx, i, j);
-            if (!tText || tText[0] == '\0') continue;
-            if (tText[0] == '[' || (tText[0] == '<' && tText[1] == '|')) continue;
-
-            int64_t t0 = (int64_t) td.t0 * 10LL;
-            int64_t t1 = (int64_t) td.t1 * 10LL;
-            if (t0 < segT0) t0 = segT0;
-            if (t1 < t0) t1 = t0;
-
-            bool startsNewWord = (tText[0] == ' ' || tText[0] == '\n' || tText[0] == '\t');
-            const char *cleanPtr = tText;
-            while (*cleanPtr == ' ' || *cleanPtr == '\n' || *cleanPtr == '\t') cleanPtr++;
-            if (*cleanPtr == '\0') continue;
-
-            if (startsNewWord && wordLen > 0) {
-                wordBuf[wordLen] = '\0';
-                sb_append_fmt(&out, &outLen, &outCap, "W", wStart, wEnd > wStart ? wEnd : wStart + 40);
-                sb_append_sanitized(&out, &outLen, &outCap, wordBuf);
-                sb_append_char(&out, &outLen, &outCap, '\n');
-                wordLen = 0;
-            }
-
-            if (wordLen == 0) {
-                wStart = t0;
-            }
-            wEnd = t1 > wEnd ? t1 : wEnd;
-
-            size_t addLen = strlen(cleanPtr);
-            if (wordLen + addLen < sizeof(wordBuf) - 1) {
-                memcpy(wordBuf + wordLen, cleanPtr, addLen);
-                wordLen += addLen;
-            }
-        }
-        if (wordLen > 0) {
-            wordBuf[wordLen] = '\0';
-            sb_append_fmt(&out, &outLen, &outCap, "W", wStart, wEnd > wStart ? wEnd : segT1);
-            sb_append_sanitized(&out, &outLen, &outCap, wordBuf);
-            sb_append_char(&out, &outLen, &outCap, '\n');
-        }
-    }
-
+    // Segmenti e parole con i tempi reali (vedi word_timing.h)
+    char *out = voce_serialize_result(ctx, samples, (int) nSamples);
+    (*env)->ReleaseFloatArrayElements(env, audioData, samples, JNI_ABORT);
     jbyteArray result = make_utf8_bytes(env, out ? out : "");
     if (out) {
-        memset(out, 0, outLen);
+        memset(out, 0, strlen(out));
         free(out);
     }
     return result;

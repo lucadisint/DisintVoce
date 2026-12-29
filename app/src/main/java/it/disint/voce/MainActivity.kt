@@ -1501,8 +1501,8 @@ class MainActivity : AppCompatActivity() {
         val words = karaokeWords
         if (words.isEmpty()) return
 
-        // Compensa ~80ms di latenza del buffer audio Android così l'evidenziazione cade sulla voce reale
-        val syncPosMs = (posMs + 80L).coerceAtMost(durMs)
+        // Piccolo anticipo (40 ms) per il ritardo di aggiornamento dello schermo, così l'evidenziazione cade sulla voce reale
+        val syncPosMs = (posMs + 40L).coerceAtMost(durMs)
         var activeIdx = -1
         for (i in words.indices) {
             val w = words[i]

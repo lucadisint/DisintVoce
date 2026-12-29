@@ -33,7 +33,7 @@ set(GGML_CPU ON CACHE BOOL "" FORCE)
 
 add_subdirectory("${WHISPER_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/whisper_build" EXCLUDE_FROM_ALL)
 
-add_library(disint_whisper SHARED whisper_jni.c)
+add_library(disint_whisper SHARED whisper_jni.c word_timing.c)
 
 target_include_directories(disint_whisper PRIVATE
     "${WHISPER_DIR}/include"
@@ -44,4 +44,4 @@ target_compile_options(disint_whisper PRIVATE -O3 -DNDEBUG)
 target_link_options(disint_whisper PRIVATE -Wl,-z,max-page-size=16384)
 
 find_library(LOG_LIB log)
-target_link_libraries(disint_whisper PRIVATE whisper ${LOG_LIB} android)
+target_link_libraries(disint_whisper PRIVATE whisper ${LOG_LIB} android m)
