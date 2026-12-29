@@ -50,6 +50,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Stessa firma a ogni build: su GitHub la chiave debug cambierebbe ogni volta
+            signingConfigs.findByName("release")?.let { signingConfig = it }
+        }
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
