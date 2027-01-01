@@ -34,6 +34,16 @@ import kotlinx.coroutines.*
 import java.io.File
 import kotlin.math.roundToInt
 
+/** Un vocale di una condivisione multipla, con la sua trascrizione. */
+private class BatchItem(val uri: Uri) {
+    var text: String = ""
+    var meta: String = ""
+    var error: String = ""
+    var durationMs: Long = 0L
+    var words: List<TimedWord> = emptyList()
+    var wasOnline: Boolean = false
+}
+
 class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -51,6 +61,13 @@ class MainActivity : AppCompatActivity() {
     private var currentTranscript: String = ""
     private var karaokeWords: List<TimedWord> = emptyList()
     private var lastAudioDurationMs: Long = 0L
+
+    // Coda di più vocali condivisi insieme. batchView: 0..n-1 = singolo vocale, n = pagina "Tutti insieme"
+    private val batchItems = mutableListOf<BatchItem>()
+    private var batchPos: Int = 0
+    private var batchView: Int = 0
+    private var batchRunning: Boolean = false
+    private var batchPageJob: Job? = null
 
     // Karaoke Mini-Player (1x / 1.5x / 2x) + Registratore Microfono in-app
     private var mediaPlayer: MediaPlayer? = null
@@ -88,6 +105,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cardMetaText: TextView
     private lateinit var cardSummaryPill: TextView
     private lateinit var cardRetryPill: TextView
+    private lateinit var batchBar: LinearLayout
+    private lateinit var batchPrevBtn: TextView
+    private lateinit var batchLabel: TextView
+    private lateinit var batchNextBtn: TextView
     private lateinit var textScroll: ScrollView
     private lateinit var transcriptView: TextView
 
@@ -98,9 +119,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var dockClearBtn: TextView
 
     private val pickAudioLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) handleAudioUri(uri)
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        handleIncomingUris(uris)
     }
 
     private val micPermLauncher = registerForActivityResult(
@@ -455,6 +476,40 @@ class MainActivity : AppCompatActivity() {
         cardTopRow.addView(cardRetryPill)
         transcriptCard.addView(cardTopRow)
 
+        // Barra ◀ Vocale 2 di 5 ▶ (visibile solo con più vocali condivisi insieme)
+        batchBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillBg("#0B1220", "#24344D", 12)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        fun batchArrow(symbol: String, description: String, step: Int) = TextView(this).apply {
+            text = symbol
+            contentDescription = description
+            gravity = Gravity.CENTER
+            textSize = 16f
+            setTextColor(Color.parseColor("#38BDF8"))
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            setOnClickListener { showBatchPage(batchView + step) }
+        }
+        batchPrevBtn = batchArrow("◀", "Vocale precedente", -1)
+        batchNextBtn = batchArrow("▶", "Vocale successivo", 1)
+        batchLabel = TextView(this).apply {
+            gravity = Gravity.CENTER
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#E2E8F0"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        batchBar.addView(batchPrevBtn)
+        batchBar.addView(batchLabel)
+        batchBar.addView(batchNextBtn)
+        transcriptCard.addView(batchBar)
+
         textScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -569,13 +624,13 @@ class MainActivity : AppCompatActivity() {
         if (ModelManager.getEngineMode(this) != EngineMode.ONLINE && ModelManager.isModelReady(this)) {
             prewarmOfflineModel()
         }
-        extractSharedAudio(intent)?.let { handleAudioUri(it) }
+        handleIncomingUris(extractSharedAudio(intent))
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        extractSharedAudio(intent)?.let { handleAudioUri(it) }
+        handleIncomingUris(extractSharedAudio(intent))
     }
 
     private fun prewarmOfflineModel() {
@@ -612,7 +667,7 @@ class MainActivity : AppCompatActivity() {
         cardMetaText.text = "IN ATTESA DI UN VOCALE"
         transcriptView.setTextColor(Color.parseColor("#94A3B8"))
         transcriptView.text =
-            "Condividi un messaggio vocale da WhatsApp verso Disint Voce, oppure tocca 📂 File qui sotto.\n\n• ✨ Auto: fino a 10s sul telefono; da 11s (o >3s) usa Online Turbo (ZDR)\n• 🔒 Offline: 100% sullo smartphone (181 MB · zero invii di rete)\n• ⚡ Online: HTTPS cifrato → disint.it → GroqCloud (Global ZDR · 0 dati salvati)\n\nTocca 🔒 Privacy in alto per informativa completa GDPR e scelta consenso."
+            "Condividi uno o più messaggi vocali da WhatsApp verso Disint Voce, oppure tocca 📂 qui sotto.\n\n• ✨ Auto: fino a 10s sul telefono; da 11s (o >3s) usa Online Turbo (ZDR)\n• 🔒 Offline: 100% sullo smartphone (181 MB · zero invii di rete)\n• ⚡ Online: HTTPS cifrato → disint.it → GroqCloud (audio e testi non conservati)\n\nTocca 🔒 Privacy in alto per informativa completa GDPR e scelta consenso."
         wavePrimaryText.text = "READY"
         waveSubText.text = when (mode) {
             EngineMode.AUTO -> "AUTO ≤10s"
@@ -623,6 +678,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshStudioChrome() {
+        updateBatchBar()
         val mode = ModelManager.getEngineMode(this)
         val offlineReady = ModelManager.isModelReady(this)
         val lang = ModelManager.getLanguage(this).uppercase()
@@ -714,13 +770,194 @@ class MainActivity : AppCompatActivity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun extractSharedAudio(intent: Intent?): Uri? {
-        if (intent?.action != Intent.ACTION_SEND) return null
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        } else {
-            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+    private fun extractSharedAudio(intent: Intent?): List<Uri> {
+        val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        return when (intent?.action) {
+            Intent.ACTION_SEND -> {
+                val uri: Uri? = if (modern) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                listOfNotNull(uri)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris: List<Uri?>? = if (modern) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                uris.orEmpty().filterNotNull()
+            }
+            else -> emptyList()
         }
+    }
+
+    // === PIÙ VOCALI INSIEME ===
+    /** Nuovi audio scelti dall'utente (condivisione, file o microfono): sostituiscono l'eventuale coda precedente. */
+    private fun handleIncomingUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        var accepted = uris
+        if (uris.size > 1) {
+            accepted = uris.filter { isAudioOrUnknown(it) }
+            if (accepted.isEmpty()) {
+                Toast.makeText(this, "Nessun file audio tra quelli scelti", Toast.LENGTH_LONG).show()
+                return
+            }
+            val skipped = uris.size - accepted.size
+            if (accepted.size > MAX_BATCH) {
+                Toast.makeText(this, "Trascrivo i primi $MAX_BATCH vocali su ${accepted.size}", Toast.LENGTH_LONG).show()
+                accepted = accepted.take(MAX_BATCH)
+            } else if (skipped > 0) {
+                Toast.makeText(this, "File non audio ignorati: $skipped", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        clearBatch()
+        if (accepted.size > 1) {
+            accepted.forEach { batchItems.add(BatchItem(it)) }
+            batchRunning = true
+            transcriptCard.keepScreenOn = true
+        }
+        handleAudioUri(accepted.first())
+    }
+
+    private fun isAudioOrUnknown(uri: Uri): Boolean {
+        val mime = try { contentResolver.getType(uri)?.lowercase() } catch (_: Exception) { null }
+        return mime == null || mime.startsWith("audio/") || mime == "application/ogg" || mime == "application/octet-stream"
+    }
+
+    private fun clearBatch() {
+        batchItems.clear()
+        batchPos = 0
+        batchView = 0
+        batchRunning = false
+        transcriptCard.keepScreenOn = false
+        updateBatchBar()
+    }
+
+    /** Chiamata alla fine di ogni trascrizione: [error] è null se è riuscita. */
+    private fun onTranscriptionFinished(sessionId: Long, error: String?) {
+        val item = batchItems.getOrNull(if (batchRunning) batchPos else batchView) ?: return
+        if (item.uri != lastAudioUri) return
+        if (error == null) {
+            item.text = currentTranscript
+            item.meta = cardMetaText.text.toString()
+            item.error = ""
+            item.durationMs = lastAudioDurationMs
+            item.words = karaokeWords
+            item.wasOnline = lastRunWasOnline
+        } else if (item.text.isBlank()) {
+            item.error = error
+        }
+
+        if (!batchRunning) {
+            // Un singolo vocale della coda è stato rifatto: aggiorna il testo complessivo salvato
+            saveBatchTranscript()
+            return
+        }
+        scope.launch {
+            if (!batchRunning || activeSessionId != sessionId) return@launch
+            if (batchPos < batchItems.lastIndex) {
+                batchPos++
+                handleAudioUri(batchItems[batchPos].uri)
+            } else {
+                batchRunning = false
+                transcriptCard.keepScreenOn = false
+                saveBatchTranscript()
+                showBatchPage(batchItems.size)
+            }
+        }
+    }
+
+    private fun batchCombinedText(): String = batchItems.withIndex().joinToString("\n\n") { (i, item) ->
+        val dur = if (item.durationMs > 0L) " · ${formatAudioDuration((item.durationMs / 1000.0).roundToInt().coerceAtLeast(1))}" else ""
+        "Vocale ${i + 1}$dur\n" + item.text.ifBlank { "(Non trascritto: ${item.error.ifBlank { "errore" }})" }
+    }
+
+    private fun batchMeta(): String {
+        val done = batchItems.count { it.text.isNotBlank() }
+        return if (done == batchItems.size) "✓ $done VOCALI TRASCRITTI" else "⚠ TRASCRITTI $done VOCALI SU ${batchItems.size}"
+    }
+
+    private fun saveBatchTranscript() {
+        if (batchItems.none { it.text.isNotBlank() }) return
+        ModelManager.saveLastTranscript(this, batchCombinedText(), batchMeta(), "${batchItems.size} vocali")
+    }
+
+    private fun showBatchPage(index: Int) {
+        if (batchRunning || isBusy || isRecording || isDownloadingModel) return
+        if (batchItems.size < 2 || index !in 0..batchItems.size) return
+        stopPlayback()
+        clearPlaybackFile()
+        lastRawAudio?.wipe()
+        lastRawAudio = null
+        batchView = index
+        transcriptView.setTextColor(Color.parseColor("#F1F5F9"))
+
+        val item = batchItems.getOrNull(index)
+        if (item == null) {
+            // Pagina "Tutti insieme": Copia, Condividi e Riassumi lavorano sul testo completo
+            lastAudioUri = null
+            karaokeWords = emptyList()
+            lastAudioDurationMs = 0L
+            val anyText = batchItems.any { it.text.isNotBlank() }
+            currentTranscript = if (anyText) batchCombinedText() else ""
+            transcriptView.text = batchCombinedText()
+            cardMetaText.text = batchMeta()
+            wavePrimaryText.text = "${batchItems.size}"
+            waveSubText.text = "VOCALI"
+        } else {
+            lastAudioUri = item.uri
+            lastRunWasOnline = item.wasOnline
+            karaokeWords = item.words
+            lastAudioDurationMs = item.durationMs
+            currentTranscript = item.text
+            if (item.text.isBlank()) {
+                transcriptView.setTextColor(Color.parseColor("#FCA5A5"))
+                transcriptView.text = "Non trascritto: ${item.error.ifBlank { "errore" }}"
+                cardMetaText.text = "ERRORE TRASCRIZIONE"
+                wavePrimaryText.text = "ERR"
+            } else {
+                transcriptView.text = item.text
+                cardMetaText.text = item.meta
+                wavePrimaryText.text = "PRONTO"
+                // L'audio viene riletto solo per il vocale aperto: in cache resta sempre una sola copia
+                val previous = batchPageJob
+                batchPageJob = scope.launch {
+                    previous?.join()
+                    if (batchItems.getOrNull(batchView) !== item || isBusy) return@launch
+                    preparePlaybackFile(null, item.uri)
+                    if (batchItems.getOrNull(batchView) !== item) {
+                        clearPlaybackFile()
+                    } else if (!isBusy) {
+                        refreshStudioChrome()
+                    }
+                }
+            }
+        }
+        updateRetryPill()
+        refreshStudioChrome()
+        if (item != null && item.durationMs > 0L) {
+            waveSubText.text = formatAudioDuration((item.durationMs / 1000.0).roundToInt().coerceAtLeast(1))
+        }
+        textScroll.scrollTo(0, 0)
+    }
+
+    private fun updateBatchBar() {
+        val n = batchItems.size
+        batchBar.visibility = if (n > 1) View.VISIBLE else View.GONE
+        if (n < 2) return
+        batchLabel.text = when {
+            batchRunning -> "Vocale ${batchPos + 1} di $n in corso…"
+            batchView == n -> "Tutti insieme ($n)"
+            else -> "Vocale ${batchView + 1} di $n"
+        }
+        val free = !batchRunning && !isBusy && !isRecording
+        batchPrevBtn.isEnabled = free && batchView > 0
+        batchNextBtn.isEnabled = free && batchView < n
+        batchPrevBtn.alpha = if (batchPrevBtn.isEnabled) 1f else 0.3f
+        batchNextBtn.alpha = if (batchNextBtn.isEnabled) 1f else 0.3f
     }
 
     private fun startModelDownload(thenTranscribeUri: Uri? = null) {
@@ -751,7 +988,8 @@ class MainActivity : AppCompatActivity() {
                 isBusy = false
                 refreshStudioChrome()
                 Toast.makeText(this@MainActivity, "Motore Offline 181 MB pronto!", Toast.LENGTH_SHORT).show()
-                val uriToRun = thenTranscribeUri ?: pendingAudioUri
+                // Se durante il download è arrivato un altro vocale, vince il più recente
+                val uriToRun = pendingAudioUri ?: thenTranscribeUri
                 if (uriToRun != null) {
                     pendingAudioUri = null
                     handleAudioUri(uriToRun)
@@ -835,6 +1073,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        pendingAudioUri = null
         stopPlayback()
         if (isRecording) stopVoiceRecording(transcribeAfter = false)
         if (isBusy) {
@@ -915,7 +1154,7 @@ class MainActivity : AppCompatActivity() {
         waveSubText.text = "ZDR"
         cardMetaText.text = "⚡ ${reasonNote}INVIO CIFRATO ONLINE TURBO…"
         transcriptView.setTextColor(Color.parseColor("#94A3B8"))
-        transcriptView.text = "Trascrizione rapida in corso (whisper-large-v3-turbo · 0 dati salvati)…"
+        transcriptView.text = "Trascrizione rapida in corso (whisper-large-v3 · audio e testo non conservati online)…"
 
         activeJob = scope.launch {
             val t0 = System.currentTimeMillis()
@@ -952,6 +1191,7 @@ class MainActivity : AppCompatActivity() {
                 updateRetryPill()
                 refreshStudioChrome()
                 ModelManager.saveLastTranscript(this@MainActivity, currentTranscript, meta, lastDurationLabel)
+                onTranscriptionFinished(sessionId, null)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -968,6 +1208,7 @@ class MainActivity : AppCompatActivity() {
                     transcriptView.text = "Online non disponibile (${e.message ?: "verifica connessione"}).\n\nTocca 🔒 Offline per scaricare il motore locale da 181 MB come paracadute."
                     wavePrimaryText.text = "ERR"
                     refreshStudioChrome()
+                    onTranscriptionFinished(sessionId, "Online non disponibile, ${e.message ?: "verifica la connessione"}")
                 }
             }
         }
@@ -1135,6 +1376,7 @@ class MainActivity : AppCompatActivity() {
                 updateRetryPill()
                 refreshStudioChrome()
                 ModelManager.saveLastTranscript(this@MainActivity, currentTranscript, meta, durFmt)
+                onTranscriptionFinished(sessionId, null)
             } catch (e: CancellationException) {
                 watchdogJob?.cancel()
                 throw e
@@ -1149,6 +1391,7 @@ class MainActivity : AppCompatActivity() {
                 transcriptView.text = "Errore: ${e.message ?: "Impossibile leggere questo file audio"}"
                 wavePrimaryText.text = "ERR"
                 refreshStudioChrome()
+                onTranscriptionFinished(sessionId, e.message ?: "file audio non leggibile")
             }
         }
     }
@@ -1218,7 +1461,10 @@ class MainActivity : AppCompatActivity() {
             if (allowOnline) {
                 summary = try {
                     usedAi = true
-                    OnlineTranscriber.summarizeText(text, lang)
+                    val out = OnlineTranscriber.summarizeText(text, lang)
+                    if (text.length > OnlineTranscriber.MAX_SUMMARY_CHARS) {
+                        out + "\n\n⚠ Testo molto lungo: analizzata solo la prima parte."
+                    } else out
                 } catch (_: Exception) {
                     usedAi = false
                     OnlineTranscriber.localExtractiveSummary(text)
@@ -1233,7 +1479,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSummaryDialog(summary: String, isOnlineAi: Boolean) {
-        val title = if (isOnlineAi) "📝 Riassunto AI (ZDR)" else "📝 Punti chiave (Locale)"
+        val title = if (isOnlineAi) "📝 Riassunto e cose da fare" else "📝 Punti chiave (sul telefono)"
         AlertDialog.Builder(this)
             .setTitle(title)
             .setMessage(summary)
@@ -1245,6 +1491,7 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton("↗ Condividi") { _, _ -> shareTranscript(summary) }
             .setNegativeButton("Chiudi", null)
             .show()
+            .findViewById<TextView>(android.R.id.message)?.setTextIsSelectable(true)
     }
 
     // === REGISTRATORE MICROFONO IN-APP ===
@@ -1329,7 +1576,7 @@ class MainActivity : AppCompatActivity() {
         refreshStudioChrome()
 
         if (transcribeAfter && file != null && file.exists() && file.length() > 100 && elapsedMs >= 350L) {
-            handleAudioUri(Uri.fromFile(file))
+            handleIncomingUris(listOf(Uri.fromFile(file)))
         } else {
             if (transcribeAfter) {
                 Toast.makeText(this, "Registrazione troppo breve", Toast.LENGTH_SHORT).show()
@@ -1568,6 +1815,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun wipeTranscript() {
         stopPlayback()
+        clearBatch()
         if (isRecording) stopVoiceRecording(transcribeAfter = false)
         WhisperEngine.requestAbort()
         activeJob?.cancel()
@@ -1612,12 +1860,17 @@ class MainActivity : AppCompatActivity() {
             "Stato attuale: 🔒 Nessun audio inviato online finché non dai il consenso."
         }
         val msg = buildString {
-            append("Disint Voce supporta due modalità di trascrizione:\n\n")
-            append("🔒 OFFLINE (100% sullo smartphone)\n")
-            append("L'audio viene elaborato interamente sul tuo telefono (modello Whisper 181 MB). Nessun dato lascia mai il dispositivo: usa questa modalità per messaggi strettamente riservati.\n\n")
+            append("🔒 OFFLINE (tutto sullo smartphone)\n")
+            append("Trascrizione e punti chiave vengono creati sul telefono (modello Whisper 181 MB). Audio e testi non vengono inviati: usa questa modalità per i messaggi riservati.\n\n")
             append("⚡ ONLINE TURBO / ✨ AUTO\n")
-            append("Solo con il tuo consenso esplicito, l'audio viene inviato via HTTPS/TLS cifrato (con verifica certificati) tramite il proxy www.disint.it (zero salvataggi, cancellazione immediata) a GroqCloud (Groq Inc., USA) con Global Zero Data Retention (ZDR): nessuna conservazione dei file audio/testi e nessun uso per addestramento AI.\n")
-            append("Nota trasparente: non è crittografia end-to-end tra utenti perché il servizio AI deve leggere l'audio per trascriverlo.\n\n")
+            append("Solo con il tuo consenso, l'audio viene inviato con connessione cifrata (HTTPS/TLS) a www.disint.it e da lì a GroqCloud (Groq Inc., USA), che lo trascrive. In Auto i vocali brevi vengono prima elaborati sul telefono.\n\n")
+            append("📝 RIASSUMI\n")
+            append("Solo quando tocchi il pulsante. In Online o Auto, con il consenso, il testo della trascrizione viene inviato a GroqCloud con lo stesso percorso. In Offline resta sul telefono.\n\n")
+            append("🎙 MICROFONO\n")
+            append("L'app registra solo dopo che tocchi 🎙 e finché non tocchi ⏹. La registrazione segue la modalità scelta, come ogni altro vocale.\n\n")
+            append("COSA VIENE CONSERVATO\n")
+            append("Audio e testi non vengono conservati né da disint.it né da GroqCloud (Zero Data Retention) e non vengono usati per addestrare AI. Contro gli abusi, disint.it tiene solo un'impronta dell'indirizzo IP con gli orari delle richieste. Sul telefono restano l'ultima trascrizione e una copia temporanea dell'audio aperto: 🗑 le cancella.\n\n")
+            append("Nota: non è crittografia end-to-end, perché il servizio deve leggere l'audio per trascriverlo.\n\n")
             append(statusLine)
         }
 
@@ -1684,5 +1937,10 @@ class MainActivity : AppCompatActivity() {
         lastRawAudio?.wipe()
         lastRawAudio = null
         scope.cancel()
+    }
+
+    private companion object {
+        /** Sotto il limite orario del server (30 richieste), così resta margine per riassunti e singoli vocali. */
+        const val MAX_BATCH = 20
     }
 }

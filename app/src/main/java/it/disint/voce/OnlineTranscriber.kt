@@ -32,8 +32,9 @@ data class OnlineResult(
 object OnlineTranscriber {
     private const val ENDPOINT = "https://www.disint.it/voce/api.php"
     private const val APP_TOKEN = "DisintVoce-v13-k9p2m7"
-    private const val USER_AGENT = "DisintVoce/1.8 (Android)"
+    private const val USER_AGENT = "DisintVoce/1.9 (Android)"
     private const val MAX_BYTES = 20 * 1024 * 1024
+    const val MAX_SUMMARY_CHARS = 12_000
 
     suspend fun readRawAudio(ctx: Context, uri: Uri): RawAudio = withContext(Dispatchers.IO) {
         val bytes = ctx.contentResolver.openInputStream(uri)?.use { input ->
@@ -167,9 +168,9 @@ object OnlineTranscriber {
         }
 
         try {
-            val form = "action=summarize" +
+            val form = "action=summarize&details=1" +
                 "&lang=" + URLEncoder.encode(lang, "UTF-8") +
-                "&text=" + URLEncoder.encode(clean.take(12_000), "UTF-8")
+                "&text=" + URLEncoder.encode(clean.take(MAX_SUMMARY_CHARS), "UTF-8")
             conn.outputStream.use { it.write(form.toByteArray(Charsets.UTF_8)) }
 
             val code = conn.responseCode
