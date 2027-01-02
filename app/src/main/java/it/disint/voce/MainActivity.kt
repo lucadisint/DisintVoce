@@ -1877,11 +1877,15 @@ class MainActivity : AppCompatActivity() {
         val builder = AlertDialog.Builder(this)
             .setTitle("🔒 Privacy & Elaborazione Dati (GDPR)")
             .setMessage(msg)
-            .setNeutralButton("📄 Privacy Policy") { _, _ -> openPrivacyPolicyWeb() }
+            .setNeutralButton("📄 Privacy Policy") { _, _ ->
+                if (pendingOnlineAction != null) clearBatch()
+                openPrivacyPolicyWeb()
+            }
 
         if (pendingOnlineAction != null) {
             cardMetaText.text = "CONSENSO RICHIESTO PER ONLINE TURBO"
             builder.setCancelable(true)
+            builder.setOnCancelListener { clearBatch() }
             builder.setPositiveButton("⚡ Consenti Online (ZDR)") { _, _ ->
                 ModelManager.setOnlineConsent(this, true)
                 Toast.makeText(this, "Consenso Online Turbo salvato", Toast.LENGTH_SHORT).show()
@@ -1894,6 +1898,7 @@ class MainActivity : AppCompatActivity() {
                 if (fallbackOfflineUri != null) {
                     handleAudioUri(fallbackOfflineUri)
                 } else {
+                    clearBatch()
                     Toast.makeText(this, "Modalità Solo Offline attiva (100% locale)", Toast.LENGTH_SHORT).show()
                 }
             }
